@@ -1,5 +1,5 @@
 <p align="center"><img src="docs/images/banner.svg" width="100%" alt="Relay illustration showing a folder transfer between two PCs on the same network"></p>
-<h1 align="center">Relay</h1>
+<h1 align="center"><img src="docs/images/icon.svg" width="40" height="40" align="middle" alt=""> Relay</h1>
 <p align="center">Send files straight from one Windows PC to another. Both people see the offer before the files move.</p>
 <p align="center"><a href="https://github.com/rusty-win-tools/Relay/actions/workflows/windows.yml?query=branch%3Amain">Windows downloads</a> &middot; <a href="#send-your-first-folder">First transfer</a> &middot; <a href="#connections-and-privacy">Privacy</a> &middot; <a href="#build-from-source">Build</a></p>
 

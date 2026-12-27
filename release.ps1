@@ -58,6 +58,7 @@ $entries = @{
     "$name.exe" = $binary
     'README.md' = "$PSScriptRoot\README.md"
     'docs/images/banner.svg' = "$PSScriptRoot\docs\images\banner.svg"
+    'docs/images/icon.svg' = "$PSScriptRoot\docs\images\icon.svg"
 }
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 try {

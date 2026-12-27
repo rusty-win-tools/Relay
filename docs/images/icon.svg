@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <title>Relay</title>
+  <rect width="64" height="64" rx="14" fill="#111a28"/>
+  <path d="M12 22H50M40 12L50 22L40 32M52 42H14M24 32L14 42L24 52" fill="none" stroke="#5ee2db" stroke-width="4.3" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
