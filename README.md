@@ -1,20 +1,79 @@
-# Relay
+<p align="center"><img src="docs/images/banner.svg" width="100%" alt="Relay illustration showing a folder transfer between two PCs on the same network"></p>
+<h1 align="center">Relay</h1>
+<p align="center">Send files straight from one Windows PC to another. Both people see the offer before the files move.</p>
+<p align="center"><a href="https://github.com/rusty-win-tools/Relay/actions/workflows/windows.yml?query=branch%3Amain">Windows downloads</a> &middot; <a href="#send-your-first-folder">First transfer</a> &middot; <a href="#connections-and-privacy">Privacy</a> &middot; <a href="#build-from-source">Build</a></p>
 
-A direct file and folder transfer utility for two Windows 10/11 x64 PCs on a private IPv4 network. Run `Relay.exe` on each PC. No account, cloud service, background service or persistent listener is required.
+Relay is a native Rust file transfer app for Windows 10 and 11. Both computers
+need a local IPv4 connection. The files go directly between them, without an
+account, cloud storage or an always-running service.
 
-1. On the receiving PC, choose **Receive**, a destination folder, and the private IP address of the adapter connected to your network. Create an invitation. It expires in five minutes or after one connection.
-2. On the sender, drop files and folders, or choose them in **Send**. Use **Find nearby** if the receiver enabled announcements; otherwise enter the exact address and port. Type the invitation code shown by the receiver and review the file list.
-3. Both PCs show a second, connection-specific code. Compare it and the list before choosing **Match and accept** on the receiver. The offer expires after two minutes.
-4. **Activity** shows the verified receipt and opens the new destination folder. Receipts last only for this session. Cancel or close to stop. Interrupted transfers are not resumed.
+## Get Relay
 
-## Network and file handling
+Sign in with repository access, select the newest successful
+[Windows build](https://github.com/rusty-win-tools/Relay/actions/workflows/windows.yml?query=branch%3Amain)
+and open **Artifacts**. Choose the build for **each PC**: `Relay-windows-x64.zip`
+for Intel or AMD, or `Relay-windows-arm64.zip` for Windows on Arm. The sender
+and receiver can use different architectures. Extract and run `Relay.exe` on both.
 
-Relay listens only during an invitation, on a random TCP port on the selected adapter. Optional nearby discovery announces only the port and protocol marker on UDP 45439; **Find nearby** listens for four seconds. On isolated Wi-Fi or a network blocking broadcasts, use the manual address. Loopback is available for two instances on one PC.
+## Send your first folder
 
-Each invitation generates an ephemeral TLS certificate. The invitation code is its shortened SHA-256 fingerprint, not a password. The sender checks it before trusting that certificate and sharing the list over TLS 1.3. Both screens derive the comparison code from the established TLS session. Sender approval is manual, not based on the device name or IP.
+1. **On the receiving PC**, open **Receive**, click **Choose folder** and select
+   the local IPv4 address for the network both PCs share. Choose **Create
+   invitation**. It lasts five minutes or one connection, whichever comes first.
+2. **On the sending PC**, drop a folder onto **Send** or use **Add files** and
+   **Add folder**. Enter `address:port` in the first box and the invitation code
+   in the second. Choose **Review offer**, check the list and select **Send offer**.
+3. **Compare the second code on both screens.** The receiving PC now shows
+   names and sizes. Only choose **Match and accept** if the codes and the
+   expected files match. Decline or wait two minutes to let the offer expire.
+4. **Open Activity** to see the verified receipt. On the receiver, **Open folder**
+   takes you straight to the new `Relay-...` directory. Existing files are not
+   overwritten.
 
-File contents are streamed in 256 KiB blocks after approval. Each file is checked against the sender's SHA-256 digest. Relay stages the batch in the destination and publishes a new `Relay-...` directory without overwriting existing files. A lost final receipt can mean the folder was already published; check the receiving PC before retrying.
+**Trying it on one PC?** Open two instances. On the receiver, select `127.0.0.1`
+(**This PC only**). On the sender, enter the displayed address, port and code.
 
-Limits: 2,048 regular files, 32 path components, 2 MiB of metadata, 2 TiB total. Empty folders, alternate streams, links and online-only files are not transferred. Conflicting or unsupported file names must be resolved before sending.
+## Connections and privacy
 
-Build with stable Rust MSVC x64, Visual Studio C++ Build Tools, the Windows SDK, CMake and NASM. `.\release.ps1` runs the loopback tests and release checks and verifies `dist\Relay-windows-x64.zip`. All UI source is included.
+The receiver listens on a temporary TCP port on the selected adapter. To use
+**Find nearby**, enable **Announce this invitation to nearby Relay users** before
+creating the invitation. Relay broadcasts a protocol marker and port over UDP
+45439, never the invitation code. The sender listens for up to four seconds.
+If the network blocks broadcasts, enter the displayed address and port manually.
+Both computers must still be able to reach one another.
+
+The invitation code identifies the receiver's temporary certificate by a
+shortened SHA-256 fingerprint. The sender checks it before sharing the file
+list over TLS 1.3. The second code belongs to that connection. Compare it
+directly; a familiar device name or address alone does not identify a sender.
+
+After approval, Relay streams 256 KiB blocks, checks each file against its
+SHA-256 digest and makes the new folder available only after verification.
+Receipts stay in memory for this session. Cancelling stops the job; interrupted
+transfers do not resume. If a final receipt is lost, check the destination
+before sending again.
+
+## Transfer limits
+
+| Per offer | Limit |
+| --- | --- |
+| Regular files | 2,048 |
+| Total size | 2 TiB |
+| Relative path | 32 components, 240 UTF-16 code units per name and 768 in total |
+| File list | 2 MiB of metadata |
+
+Empty folders, alternate streams, links and online-only files are not transferred.
+Resolve conflicting names or unsupported Windows paths before sending.
+
+## Build from source
+
+Install [stable Rust](https://rustup.rs) with rustfmt and Clippy, Visual Studio
+C++ desktop tools and the Windows SDK. Install LLVM with `clang-cl` for ARM64.
+For x64 the locked TLS dependency supports prebuilt NASM objects. Keep CMake
+and NASM available if building its assembly from source.
+
+Run `.\release.ps1` in PowerShell. It checks formatting, runs the loopback
+tests and Clippy, and verifies `dist\Relay-windows-<arch>.zip`. To cross-build,
+install the matching Rust target and MSVC libraries and use `-Architecture arm64`
+or `-Architecture x64`. Cross-builds compile tests without executing them.
+GitHub Actions runs them on both native architectures on every push to `main`.
