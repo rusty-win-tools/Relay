@@ -1,7 +1,7 @@
 <p align="center"><img src="docs/images/banner.svg" width="100%" alt="Relay illustration showing a folder transfer between two PCs on the same network"></p>
 <h1 align="center"><img src="docs/images/icon.svg" width="40" height="40" align="middle" alt=""> Relay</h1>
 <p align="center">Send files straight from one Windows PC to another. Both people see the offer before the files move.</p>
-<p align="center"><a href="https://github.com/rusty-win-tools/Relay/actions/workflows/windows.yml?query=branch%3Amain">Windows downloads</a> &middot; <a href="#send-your-first-folder">First transfer</a> &middot; <a href="#connections-and-privacy">Privacy</a> &middot; <a href="#build-from-source">Build</a></p>
+<p align="center"><a href="https://github.com/rusty-win-tools/Relay/releases/latest">Windows downloads</a> &middot; <a href="#send-your-first-folder">First transfer</a> &middot; <a href="#connections-and-privacy">Privacy</a> &middot; <a href="#build-from-source">Build</a></p>
 
 Relay is a native Rust file transfer app for Windows 10 and 11. Both computers
 need a local IPv4 connection. The files go directly between them, without an
@@ -9,11 +9,12 @@ account, cloud storage or an always-running service.
 
 ## Get Relay
 
-Sign in with repository access, select the newest successful
-[Windows build](https://github.com/rusty-win-tools/Relay/actions/workflows/windows.yml?query=branch%3Amain)
-and open **Artifacts**. Choose the build for **each PC**: `Relay-windows-x64.zip`
-for Intel or AMD, or `Relay-windows-arm64.zip` for Windows on Arm. The sender
-and receiver can use different architectures. Extract and run `Relay.exe` on both.
+Sign in with repository access and choose the ZIP for **each PC**:
+[Intel or AMD (x64)](https://github.com/rusty-win-tools/Relay/releases/latest/download/Relay-windows-x64.zip)
+or [Windows on Arm (ARM64)](https://github.com/rusty-win-tools/Relay/releases/latest/download/Relay-windows-arm64.zip).
+The sender and receiver can use different architectures. Extract and run
+`Relay.exe` on both. The [latest release](https://github.com/rusty-win-tools/Relay/releases/latest)
+also includes standalone executables and `SHA256SUMS.txt`.
 
 ## Send your first folder
 
@@ -76,4 +77,7 @@ Run `.\release.ps1` in PowerShell. It checks formatting, runs the loopback
 tests and Clippy, and verifies `dist\Relay-windows-<arch>.zip`. To cross-build,
 install the matching Rust target and MSVC libraries and use `-Architecture arm64`
 or `-Architecture x64`. Cross-builds compile tests without executing them.
-GitHub Actions runs them on both native architectures on every push to `main`.
+GitHub Actions checks pull requests and `main` on both native architectures.
+Passing `main` builds publish a versioned GitHub Release.
+[Microsoft Store packaging and submission](https://github.com/rusty-win-tools/Relay/blob/main/store/README.md)
+use the same verified binaries.
