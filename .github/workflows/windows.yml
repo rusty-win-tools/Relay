@@ -182,10 +182,13 @@ jobs:
           echo 'published=true' >> "$GITHUB_OUTPUT"
 
   store:
-    name: Microsoft Store update
+    name: Microsoft Store
     needs: [prepare, release]
-    if: needs.release.outputs.published == 'true' && vars.STORE_AUTO_PUBLISH == 'true'
+    if: needs.release.outputs.published == 'true' && vars.STORE_PRODUCT_ID != ''
+    permissions:
+      contents: read
+      id-token: write
     uses: ./.github/workflows/store-publish.yml
     with:
       tag: v${{ needs.prepare.outputs.version }}
-      submit: true
+      submit: ${{ vars.STORE_AUTO_PUBLISH == 'true' }}
