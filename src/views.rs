@@ -1,4 +1,4 @@
-use crate::{Relay, Stage, Update, lan, tls, transfer};
+use crate::{Relay, Stage, Update, lan, resume, tls, transfer};
 use pulse_ui::{self as p, egui::*, native};
 use std::{
     sync::Arc,
@@ -77,6 +77,10 @@ impl Relay {
                     self.send_confirm = true;
                 }
             });
+            ui.checkbox(
+                &mut self.allow_resume,
+                "Allow the receiver to keep and resume interrupted transfers",
+            );
         });
         if self.files.is_empty() {
             p::empty(
@@ -158,30 +162,58 @@ impl Relay {
     }
     pub fn receiver(&mut self, ui: &mut Ui) {
         let t = self.shell.t;
-        ScrollArea::vertical().show(ui,|ui|{
-            p::panel(ui,t,|ui|{
+        ScrollArea::vertical().show(ui, |ui| {
+            p::panel(ui, t, |ui| {
                 ui.label(p::section("Destination"));
-                ui.horizontal(|ui|{
-                    if ui.button("Choose folder").clicked() && let Some(dest)=rfd::FileDialog::new().pick_folder(){self.dest=Some(dest);}
-                    let name=self.dest.as_ref().map_or_else(||"No folder selected".to_owned(),|path|path.display().to_string());
+                ui.horizontal(|ui| {
+                    if ui.button("Choose folder").clicked()
+                        && let Some(dest) = rfd::FileDialog::new().pick_folder()
+                    {
+                        self.dest = Some(dest);
+                    }
+                    let name = self.dest.as_ref().map_or_else(
+                        || "No folder selected".to_owned(),
+                        |path| path.display().to_string(),
+                    );
                     ui.add(Label::new(&name).truncate()).on_hover_text(name);
                 });
-                ui.label(p::small(t,"Each transfer is saved in a new folder. Existing files are never replaced."));
-            });
-            p::panel(ui,t,|ui|{
-                ui.label(p::section("Network"));
-                ui.horizontal(|ui|{
-                    ComboBox::from_id_salt("local").selected_text(self.ip.to_string()).show_ui(ui,|ui|{
-                        for &ip in &self.ips{ui.selectable_value(&mut self.ip,ip,ip.to_string());}
-                    });
-                    ui.label(if self.ip.is_loopback(){"This PC only"}else{"Local IPv4 address"});
+                ui.label(p::small(t, "Each transfer is saved in a new folder. Existing files are never replaced."));
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut self.keep_progress, "Keep and resume interrupted transfers");
+                    if let Some(dest) = &self.dest
+                        && ui.button("Open resume folder").clicked()
+                        && let Err(e) = resume::folder(dest)
+                            .and_then(|path| Ok(native::reveal(&path)?))
+                    {
+                        self.shell.notice(e.to_string());
+                    }
                 });
-                ui.add_enabled_ui(!self.ip.is_loopback(),|ui|ui.checkbox(&mut self.discoverable,"Announce this invitation to nearby Relay users"));
-                ui.label(p::small(t,"Only the selected interface listens. Discovery sends the address and port, never the code. The invitation expires after five minutes or one connection."));
-                if ui.add_enabled_ui(self.dest.is_some(),|ui|p::primary(ui,t,"Create invitation")).inner.clicked(){
-                    let dest=self.dest.clone().unwrap();
-                    let (ip,announce)=(self.ip,self.discoverable);
-                    self.run(ui.ctx(),"Preparing a single-use invitation",move|link|transfer::receive(&link,ip,announce,&dest).map(Update::Done));
+                if self.keep_progress {
+                    ui.label(p::small(t, "Saves unencrypted blocks in .relay-resume-v1 here. Allow up to twice the transfer size. Retry with this folder, a new invitation and fresh approval."));
+                }
+            });
+            p::panel(ui, t, |ui| {
+                ui.label(p::section("Network"));
+                ui.horizontal(|ui| {
+                    ComboBox::from_id_salt("local")
+                        .selected_text(self.ip.to_string())
+                        .show_ui(ui, |ui| {
+                            for &ip in &self.ips {
+                                ui.selectable_value(&mut self.ip, ip, ip.to_string());
+                            }
+                        });
+                    ui.label(if self.ip.is_loopback() { "This PC only" } else { "Local IPv4 address" });
+                });
+                ui.add_enabled_ui(!self.ip.is_loopback(), |ui| {
+                    ui.checkbox(&mut self.discoverable, "Announce this invitation to nearby Relay users")
+                });
+                ui.label(p::small(t, "Only the selected interface listens. Discovery sends the address and port, never the code. The invitation expires after five minutes or one connection."));
+                if ui.add_enabled_ui(self.dest.is_some(), |ui| p::primary(ui, t, "Create invitation")).inner.clicked() {
+                    let dest = self.dest.clone().unwrap();
+                    let (ip, announce, resume) = (self.ip, self.discoverable, self.keep_progress);
+                    self.run(ui.ctx(), "Preparing a single-use invitation", move |link| {
+                        transfer::receive(&link, ip, announce, &dest, resume).map(Update::Done)
+                    });
                 }
             });
         });
@@ -228,16 +260,25 @@ impl Relay {
                 ));
                 ui.ctx().request_repaint_after(Duration::from_secs(1));
             }),
-            Stage::Waiting(check) => p::panel(ui, t, |ui| {
+            Stage::Waiting { compare, resumable } => p::panel(ui, t, |ui| {
                 ui.label(p::section("Waiting for approval"));
                 ui.label("Check that this number matches the Receive screen. Only names and sizes have been shared.");
-                code(ui, t, check);
+                code(ui, t, compare);
+                ui.label(p::small(
+                    t,
+                    if *resumable {
+                        "Resume enabled. Matching blocks will be checked after approval."
+                    } else {
+                        "Starting fresh. Resume is off or unavailable on one PC."
+                    },
+                ));
             }),
             Stage::Approval {
                 peer,
                 items,
                 total,
                 compare,
+                resumable,
             } => {
                 p::panel(ui, t, |ui| {
                     ui.label(p::section(format!(
@@ -253,6 +294,14 @@ impl Relay {
                                 .truncate(),
                         );
                     }
+                    ui.label(p::small(
+                        t,
+                        if *resumable {
+                            "Resume enabled. Verify saved blocks and keep progress if interrupted."
+                        } else {
+                            "Starting fresh. Resume is off or unavailable on one PC."
+                        },
+                    ));
                     ui.horizontal(|ui| {
                         if p::primary(ui, t, "Match and accept").clicked() {
                             job.control.decide(true);
@@ -287,6 +336,7 @@ impl Relay {
                 rate,
                 index,
                 count,
+                resumed,
             } => p::panel(ui, t, |ui| {
                 let fraction = *done as f32 / (*total).max(1) as f32;
                 ui.label(p::section(format!(
@@ -295,17 +345,23 @@ impl Relay {
                 )));
                 ui.add(Label::new(file).truncate()).on_hover_text(file);
                 p::meter(ui, t, fraction, t.accent);
-                let eta = total.saturating_sub(*done) as f64 / rate.max(1.);
+                let speed = if *rate > 0. {
+                    let eta = total.saturating_sub(*done) as f64 / rate;
+                    format!("{}/s   /   {eta:.0} s remaining", p::bytes(*rate as u64))
+                } else {
+                    "Verifying saved data".to_owned()
+                };
                 ui.label(p::small(
                     t,
-                    format!(
-                        "{} of {}   /   {}/s   /   {:.0} s remaining",
-                        p::bytes(*done),
-                        p::bytes(*total),
-                        p::bytes(*rate as u64),
-                        eta
-                    ),
+                    format!("{} of {}   /   {speed}", p::bytes(*done), p::bytes(*total)),
                 ));
+                if let Some(reused) = resumed {
+                    ui.label(format!(
+                        "Resume enabled   /   {} reused   /   {} whole files skipped",
+                        p::bytes(reused.bytes),
+                        reused.files
+                    ));
+                }
             }),
         }
     }
@@ -344,6 +400,15 @@ impl Relay {
                             format!("{}   /   {:.1} s", entry.peer, entry.elapsed.as_secs_f32()),
                         ));
                     });
+                    if let Some(reused) = entry.resumed {
+                        ui.label(p::small(t, format!(
+                            "Resume   /   {} reused ({} whole files)   /   {} transferred",
+                            p::bytes(reused.bytes), reused.files, p::bytes(entry.total - reused.bytes)
+                        )));
+                    }
+                    if entry.cleanup_incomplete {
+                        ui.label("Receipt not acknowledged or cleanup incomplete. Check the destination before retrying; progress may remain in the resume folder.");
+                    }
                     if let Some(path) = &entry.saved {
                         ui.horizontal(|ui| {
                             if ui.button("Open folder").clicked()
@@ -366,6 +431,7 @@ impl Relay {
                 ("1   Create an invitation","On the receiving PC choose Receive, a destination and your local IPv4 address. Turn on announcements to appear in Find nearby."),
                 ("2   Review and send","On the sending PC add files or folders, choose a nearby invitation or enter its address, then type the invitation code and review the list."),
                 ("3   Check both screens","Match the second code on both PCs before accepting. Files are sent over TLS 1.3 and verified before the receiver publishes the new folder."),
+                ("Resume after a disconnect","Enable resume on both PCs before the first transfer. For each retry, choose the same destination and files, create a new invitation and compare codes again. Relay checks saved blocks and sends only missing data. To discard progress, open the resume folder from Receive and remove it when idle."),
                 ("Connection tips","Use the same private network on both devices. If discovery is blocked, use the displayed address and port. A failed or expired invitation requires a new code."),
             ]{p::panel(ui,t,|ui|{ui.label(p::section(title));ui.label(text);});}
         });

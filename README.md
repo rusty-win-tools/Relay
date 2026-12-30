@@ -1,7 +1,7 @@
 <p align="center"><img src="docs/images/banner.svg" width="100%" alt="Relay illustration showing a folder transfer between two PCs on the same network"></p>
 <h1 align="center"><img src="docs/images/icon.svg" width="40" height="40" align="middle" alt=""> Relay</h1>
 <p align="center">Send files straight from one Windows PC to another. Both people see the offer before the files move.</p>
-<p align="center"><a href="https://github.com/rusty-win-tools/Relay/releases/latest">Windows downloads</a> &middot; <a href="#send-your-first-folder">First transfer</a> &middot; <a href="#connections-and-privacy">Privacy</a> &middot; <a href="#build-from-source">Build</a></p>
+<p align="center"><a href="https://github.com/rusty-win-tools/Relay/releases/latest">Windows downloads</a> &middot; <a href="#send-your-first-folder">First transfer</a> &middot; <a href="#resume-after-a-disconnect">Resume</a> &middot; <a href="#connections-and-privacy">Privacy</a> &middot; <a href="#build-from-source">Build</a></p>
 
 Relay is a native Rust file transfer app for Windows 10 and 11. Both computers
 need a local IPv4 connection. The files go directly between them, without an
@@ -34,6 +34,30 @@ also includes standalone executables and `SHA256SUMS.txt`.
 **Trying it on one PC?** Open two instances. On the receiver, select `127.0.0.1`
 (**This PC only**). On the sender, enter the displayed address, port and code.
 
+## Resume after a disconnect
+
+1. **Before the first transfer**, select **Keep and resume interrupted
+   transfers** on Receive (off by default). Leave **Allow the receiver to keep
+   and resume interrupted transfers** checked on Send. Use a private local
+   destination with room for both the new files and the checkpoints — about
+   twice the offer size, plus filesystem overhead.
+2. After a disconnect or **Cancel**, choose the **same destination** and turn
+   resume back on if you restarted Relay. Create a **new invitation**. On Send,
+   keep the queue or add the same files again, enter the new address and code,
+   and review the offer. Compare the new second code and accept again. Relay
+   never reconnects or approves automatically.
+3. Progress and **Activity** show bytes reused and entire files skipped. Relay
+   rereads the sources, but sends no file payload for verified matches. Large
+   files resume in 4 MiB blocks; an unfinished block must be sent again.
+   Different receivers and destinations use their own saved data, not the
+   sender's memory of an address or file name.
+
+Both PCs show whether resume was negotiated. If either side disables it or
+uses an older Relay, the original one-shot transfer runs without using or
+creating checkpoints. If the final receipt is lost, **check the destination
+before retrying**. A verified folder may already exist; a retry always saves
+to a new folder, never over the old one.
+
 ## Connections and privacy
 
 The receiver listens on a temporary TCP port on the selected adapter. To use
@@ -48,11 +72,25 @@ shortened SHA-256 fingerprint. The sender checks it before sharing the file
 list over TLS 1.3. The second code belongs to that connection. Compare it
 directly; a familiar device name or address alone does not identify a sender.
 
-After approval, Relay streams 256 KiB blocks, checks each file against its
-SHA-256 digest and makes the new folder available only after verification.
-Receipts stay in memory for this session. Cancelling stops the job; interrupted
-transfers do not resume. If a final receipt is lost, check the destination
-before sending again.
+Relay negotiates optional resume support through TLS ALPN. Only after approval
+does the sender provide block SHA-256 digests over TLS. The receiver checks
+the relative path, size and block position, rehashes saved bytes and replies
+whether each matching block is available. It never sends local file contents
+or a list of checkpoints. Missing, changed or damaged blocks are requested
+again. In either mode, payload moves in 256 KiB chunks and the receiver checks
+each whole file's SHA-256 digest before publishing the new folder.
+
+Receipts stay in memory for this session. Resume stores **unencrypted file
+data** in the receiver's `.relay-resume-v1` subfolder, not credentials,
+invitation codes or sender paths. Relay excludes this folder from sends.
+Treat it like the files themselves. Used checkpoints are removed after
+publication and receipt acknowledgement. Abandoned, conflicting or damaged
+entries may remain. Use **Receive → Open resume folder** to review them.
+Only one resumable transfer can use a destination at a time. To discard
+all saved progress there, remove the entire `.relay-resume-v1` folder in
+Explorer when no transfer is running. If the folder is blocked, unrecognized
+or occupied by an unrelated file, choose another destination or turn off
+resume; Relay won't overwrite it.
 
 ## Transfer limits
 
@@ -73,8 +111,10 @@ C++ desktop tools and the Windows SDK. Install LLVM with `clang-cl` for ARM64.
 For x64 the locked TLS dependency supports prebuilt NASM objects. Keep CMake
 and NASM available if building its assembly from source.
 
-Run `.\release.ps1` in PowerShell. It checks formatting, runs the loopback
-tests and Clippy, and verifies `dist\Relay-windows-<arch>.zip`. To cross-build,
+Run `cargo test --locked` for isolated fixtures and loopback tests, including
+socket disconnects, fresh approvals, corrupted checkpoints and lost receipt
+acknowledgements. Run `.\release.ps1` in PowerShell to check formatting, run
+tests and Clippy, and verify `dist\Relay-windows-<arch>.zip`. To cross-build,
 install the matching Rust target and MSVC libraries and use `-Architecture arm64`
 or `-Architecture x64`. Cross-builds compile tests without executing them.
 GitHub Actions checks pull requests and `main` on both native architectures.

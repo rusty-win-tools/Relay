@@ -14,6 +14,7 @@ use std::{
 const NAME: &str = "relay.local";
 const LABEL: &[u8] = b"EXPORTER-Relay-v1-comparison";
 const MAX_CERT: usize = 8192;
+pub const RESUME: &[u8] = b"relay-resume-v1";
 type Client = StreamOwned<ClientConnection, TcpStream>;
 type Server = StreamOwned<ServerConnection, TcpStream>;
 
@@ -56,17 +57,20 @@ pub struct Identity {
     pub code: String,
 }
 impl Identity {
-    pub fn create() -> Result<Self> {
+    pub fn create(resume: bool) -> Result<Self> {
         let cert = rcgen::generate_simple_self_signed(vec![NAME.to_owned()])?;
         let der = cert.cert.der().clone();
         let code = fingerprint(der.as_ref());
         let key = PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
-        let config = ServerConfig::builder_with_provider(Arc::new(
+        let mut config = ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_protocol_versions(&[&TLS13])?
         .with_no_client_auth()
         .with_single_cert(vec![der.clone()], key.into())?;
+        if resume {
+            config.alpn_protocols.push(RESUME.to_vec());
+        }
         Ok(Self {
             config: Arc::new(config),
             der,
@@ -86,7 +90,7 @@ impl Identity {
         Ok((StreamOwned::new(conn, stream), format(&comparison)))
     }
 }
-pub fn connect(mut stream: TcpStream, code: &str) -> Result<(Client, String)> {
+pub fn connect(mut stream: TcpStream, code: &str, resume: bool) -> Result<(Client, String)> {
     stream.write_all(MAGIC)?;
     let der = read_frame(&mut stream, MAX_CERT)?;
     ensure!(
@@ -95,12 +99,15 @@ pub fn connect(mut stream: TcpStream, code: &str) -> Result<(Client, String)> {
     );
     let mut roots = RootCertStore::empty();
     roots.add(CertificateDer::from(der))?;
-    let config = ClientConfig::builder_with_provider(Arc::new(
+    let mut config = ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_protocol_versions(&[&TLS13])?
     .with_root_certificates(roots)
     .with_no_client_auth();
+    if resume {
+        config.alpn_protocols.push(RESUME.to_vec());
+    }
     let mut conn = ClientConnection::new(Arc::new(config), ServerName::try_from(NAME)?)?;
     while conn.is_handshaking() {
         conn.complete_io(&mut stream)?;

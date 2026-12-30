@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 mod batch;
 mod lan;
+mod resume;
 mod tls;
 mod transfer;
 mod views;
@@ -55,6 +56,8 @@ struct Relay {
     ips: Vec<Ipv4Addr>,
     ip: Ipv4Addr,
     discoverable: bool,
+    allow_resume: bool,
+    keep_progress: bool,
     history: VecDeque<Receipt>,
     send_confirm: bool,
     failure: Option<String>,
@@ -75,6 +78,8 @@ impl Relay {
             ip: ips[0],
             ips,
             discoverable: false,
+            allow_resume: true,
+            keep_progress: false,
             history: VecDeque::new(),
             send_confirm: false,
             failure: None,
@@ -106,10 +111,17 @@ impl Relay {
             };
             let message = match task(link) {
                 Ok(update) => update,
-                Err(_) if shared.cancel.load(Ordering::Relaxed) => {
-                    Update::Error("Cancelled.".into())
+                Err(e) => {
+                    let mut error = if shared.cancel.load(Ordering::Relaxed) {
+                        "Cancelled.".to_owned()
+                    } else {
+                        format!("{e:#}")
+                    };
+                    if shared.resumable.load(Ordering::Relaxed) {
+                        error.push_str(" To resume saved blocks, use the same files and destination with resume enabled, a new invitation and fresh approval.");
+                    }
+                    Update::Error(error)
                 }
-                Err(e) => Update::Error(format!("{e:#}")),
             };
             send.post(message);
         });
@@ -191,6 +203,9 @@ impl Relay {
                 self.address
             ));
             ui.label("The receiver will see the file names and sizes after the invitation code is checked. Compare the next code on both screens before accepting.");
+            if self.allow_resume {
+                ui.label(p::small(t, "After approval, a receiver with resume enabled can keep interrupted data and reuse verified blocks."));
+            }
             ScrollArea::vertical().max_height(200.).show_rows(
                 ui,
                 22.,
@@ -207,8 +222,9 @@ impl Relay {
                         Ok(addr) => {
                             let files = self.files.clone();
                             let code = std::mem::take(&mut self.code);
+                            let resume = self.allow_resume;
                             self.run(ctx, "Connecting to receiver", move |link| {
-                                transfer::send(&link, addr, &code, &files).map(Update::Done)
+                                transfer::send(&link, addr, &code, &files, resume).map(Update::Done)
                             });
                         }
                         Err(e) => self.failure = Some(e.to_string()),

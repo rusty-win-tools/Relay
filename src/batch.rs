@@ -15,6 +15,7 @@ use windows_sys::Win32::Storage::FileSystem::*;
 
 pub const MAX_FILES: usize = 2048;
 pub const MAX_MANIFEST: usize = 2 << 20;
+pub const PARTS_DIR: &str = ".relay-resume-v1";
 const MAX_TOTAL: u64 = 2 << 40;
 const SKIP: u32 = FILE_ATTRIBUTE_REPARSE_POINT
     | FILE_ATTRIBUTE_OFFLINE
@@ -43,18 +44,10 @@ pub struct Source {
 }
 impl Source {
     pub fn open(&self) -> Result<File> {
-        check_path(&self.path)?;
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN)
-            .share_mode(FILE_SHARE_READ)
-            .open(&self.path)?;
+        let file = open_regular(&self.path)?;
         let meta = file.metadata()?;
         ensure!(
-            meta.is_file()
-                && meta.file_attributes() & SKIP == 0
-                && meta.len() == self.item.bytes
-                && meta.last_write_time() == self.modified,
+            meta.len() == self.item.bytes && meta.last_write_time() == self.modified,
             "{} changed. Add it again.",
             self.path.display()
         );
@@ -138,7 +131,7 @@ pub fn validate<'a>(items: impl IntoIterator<Item = &'a Item>) -> Result<(u64, V
     Ok((total, manifest))
 }
 
-fn check_path(path: &Path) -> Result<()> {
+pub fn check_path(path: &Path) -> Result<()> {
     ensure!(path.is_absolute(), "Choose an absolute path.");
     for part in path.ancestors() {
         ensure!(
@@ -148,6 +141,21 @@ fn check_path(path: &Path) -> Result<()> {
         );
     }
     Ok(())
+}
+pub fn open_regular(path: &Path) -> Result<File> {
+    check_path(path)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN)
+        .share_mode(FILE_SHARE_READ)
+        .open(path)?;
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file() && meta.file_attributes() & SKIP == 0,
+        "Expected an ordinary local file: {}",
+        path.display()
+    );
+    Ok(file)
 }
 fn part(value: &OsStr) -> Result<String> {
     let name = value
@@ -167,6 +175,13 @@ pub fn collect(
     for path in paths {
         ensure!(!cancel.load(Ordering::Relaxed), "Cancelled.");
         check_path(&path)?;
+        ensure!(
+            !path.ancestors().any(|p| p
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case(PARTS_DIR))
+                && p.is_dir()),
+            "Relay's private resume folder cannot be sent."
+        );
         let name = part(
             path.file_name()
                 .context("Select files or folders, not a drive root.")?,
@@ -189,6 +204,10 @@ pub fn collect(
                 visits += 1;
                 ensure!(visits <= 8192, "Select a smaller folder.");
                 let entry = entry?;
+                if entry.file_name().eq_ignore_ascii_case(PARTS_DIR) && entry.file_type()?.is_dir()
+                {
+                    continue;
+                }
                 let mut names = parts.clone();
                 names.push(part(&entry.file_name())?);
                 pending.push((entry.path(), names));
@@ -275,6 +294,14 @@ impl Staging {
 }
 
 #[cfg(test)]
+pub fn fixture() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(".relay-test-")
+        .tempdir_in(std::env::current_dir().unwrap())
+        .unwrap()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     fn item(parts: &[&str]) -> Item {
@@ -314,7 +341,7 @@ mod tests {
     }
     #[test]
     fn extending_the_queue_checks_conflicts_against_previous_batches() {
-        let root = tempfile::tempdir().unwrap();
+        let root = fixture();
         let a = root.path().join("a.txt");
         let b = root.path().join("b.txt");
         fs::write(&a, b"one").unwrap();

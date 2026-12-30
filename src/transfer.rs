@@ -1,6 +1,6 @@
 use crate::{
     batch::{self, Item, Source, Staging},
-    lan, tls,
+    lan, resume, tls,
 };
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
@@ -18,13 +18,20 @@ use std::{
 
 const IO_WAIT: Duration = Duration::from_secs(25);
 const TIME_TO_DECIDE: Duration = Duration::from_secs(120);
+const RECEIPT_WAIT: Duration = Duration::from_secs(3);
 const READY: u8 = 1;
 const VERIFIED: u8 = 2;
 const REJECTED: u8 = 0;
 const CHUNK: usize = 256 << 10;
+const WINDOW: usize = 16 * CHUNK;
+const NEED: u8 = b'D';
+const HAVE: u8 = b'H';
+const RECEIPT_ACK: u8 = b'R';
+const RESUME_UNAVAILABLE: u8 = b'U';
 #[derive(Default)]
 pub struct Control {
     pub cancel: AtomicBool,
+    pub resumable: AtomicBool,
     answer: Mutex<Option<bool>>,
     decision: Condvar,
     socket: Mutex<Option<TcpStream>>,
@@ -33,9 +40,13 @@ impl Control {
     pub fn stop(&self) {
         self.cancel.store(true, Ordering::Relaxed);
         self.decide(false);
+        let _ = self.disconnect();
+    }
+    fn disconnect(&self) -> io::Result<()> {
         if let Some(socket) = self.socket.lock().unwrap().as_ref() {
-            let _ = socket.shutdown(Shutdown::Both);
+            socket.shutdown(Shutdown::Both)?;
         }
+        Ok(())
     }
     fn check(&self) -> Result<()> {
         ensure!(!self.cancel.load(Ordering::Relaxed), "Cancelled.");
@@ -68,7 +79,11 @@ impl Control {
 struct Watch<'a>(&'a Control);
 impl Drop for Watch<'_> {
     fn drop(&mut self) {
-        self.0.socket.lock().unwrap().take();
+        self.0
+            .socket
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
     }
 }
 pub enum Stage {
@@ -79,12 +94,16 @@ pub enum Stage {
         nearby: bool,
         expires: Instant,
     },
-    Waiting(String),
+    Waiting {
+        compare: String,
+        resumable: bool,
+    },
     Approval {
         peer: SocketAddr,
         items: Arc<Vec<Item>>,
         total: u64,
         compare: String,
+        resumable: bool,
     },
     Progress {
         file: String,
@@ -93,7 +112,13 @@ pub enum Stage {
         rate: f64,
         index: usize,
         count: usize,
+        resumed: Option<Resumed>,
     },
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Resumed {
+    pub bytes: u64,
+    pub files: usize,
 }
 pub struct Receipt {
     pub saved: Option<PathBuf>,
@@ -101,6 +126,8 @@ pub struct Receipt {
     pub count: usize,
     pub elapsed: Duration,
     pub peer: SocketAddr,
+    pub resumed: Option<Resumed>,
+    pub cleanup_incomplete: bool,
 }
 pub struct Link<'a> {
     pub control: &'a Control,
@@ -112,52 +139,72 @@ struct Meter<'a> {
     done: u64,
     total: u64,
     count: usize,
+    resumed: Option<Resumed>,
     link: &'a Link<'a>,
     buffer: Vec<u8>,
 }
 impl<'a> Meter<'a> {
-    fn new(link: &'a Link<'a>, total: u64, count: usize) -> Self {
+    fn new(link: &'a Link<'a>, total: u64, count: usize, resumable: bool) -> Self {
         let start = Instant::now();
+        link.control.resumable.store(resumable, Ordering::Relaxed);
         Self {
             start,
             last: start - Duration::from_secs(1),
             done: 0,
             total,
             count,
+            resumed: resumable.then(Resumed::default),
             link,
-            buffer: vec![0; CHUNK],
+            buffer: vec![0; if resumable { WINDOW } else { CHUNK }],
         }
+    }
+    fn progress(&mut self, item: &Item, index: usize) {
+        let sent = self.done - self.resumed.unwrap_or_default().bytes;
+        let rate = sent as f64 / self.start.elapsed().as_secs_f64().max(0.001);
+        (self.link.update)(Stage::Progress {
+            file: item.name(),
+            done: self.done,
+            total: self.total,
+            rate,
+            index: index + 1,
+            count: self.count,
+            resumed: self.resumed,
+        });
+        self.last = Instant::now();
     }
     fn copy(
         &mut self,
-        from: &mut impl Read,
-        to: &mut impl Write,
         item: &Item,
         index: usize,
+        mut transfer: impl FnMut(&mut [u8]) -> Result<bool>,
     ) -> Result<[u8; 32]> {
         self.link.control.check()?;
+        if self.resumed.is_some() && index == 0 {
+            self.progress(item, index);
+        }
         let mut hash = Sha256::new();
         let mut left = item.bytes;
+        let mut all_restored = true;
         while left != 0 {
             self.link.control.check()?;
+            let first = left == item.bytes;
             let length = left.min(self.buffer.len() as u64) as usize;
             let bytes = &mut self.buffer[..length];
-            from.read_exact(bytes)?;
+            let restored = transfer(bytes)?;
             hash.update(&*bytes);
-            to.write_all(bytes)?;
             left -= length as u64;
             self.done += length as u64;
-            if self.last.elapsed().as_millis() >= 125 {
-                let rate = self.done as f64 / self.start.elapsed().as_secs_f64().max(0.001);
-                (self.link.update)(Stage::Progress {
-                    file: item.name(),
-                    done: self.done,
-                    total: self.total,
-                    rate,
-                    index: index + 1,
-                    count: self.count,
-                });
-                self.last = Instant::now();
+            all_restored &= restored;
+            if let Some(resumed) = &mut self.resumed
+                && restored
+            {
+                resumed.bytes += length as u64;
+                if left == 0 && all_restored {
+                    resumed.files += 1;
+                }
+            }
+            if first || self.last.elapsed().as_millis() >= 125 {
+                self.progress(item, index);
             }
         }
         Ok(hash.finalize().into())
@@ -169,14 +216,89 @@ impl<'a> Meter<'a> {
             count: self.count,
             total: self.total,
             elapsed: self.start.elapsed(),
+            resumed: self.resumed,
+            cleanup_incomplete: false,
         }
     }
 }
+
+// Only negotiated peers exchange hashes and HAVE/NEED, and only after READY.
+// Window lengths come from the reviewed offer, never from peer-supplied offsets.
+fn send_block(
+    stream: &mut (impl Read + Write),
+    control: &Control,
+    bytes: &[u8],
+    resumable: bool,
+) -> Result<bool> {
+    if resumable {
+        stream.write_all(&Sha256::digest(bytes))?;
+        stream.flush()?;
+        let mut response = [0];
+        stream.read_exact(&mut response)?;
+        match response[0] {
+            HAVE => return Ok(true),
+            NEED => {}
+            _ => bail!("Unexpected resume response."),
+        }
+    }
+    for chunk in bytes.chunks(CHUNK) {
+        control.check()?;
+        stream.write_all(chunk)?;
+    }
+    Ok(false)
+}
+
+fn receive_block(
+    stream: &mut (impl Read + Write),
+    control: &Control,
+    bytes: &mut [u8],
+    parts: Option<&mut resume::Parts>,
+) -> Result<bool> {
+    let missing = if let Some(parts) = parts {
+        let mut hash = resume::Hash::default();
+        stream.read_exact(&mut hash)?;
+        let have = parts.restore(hash, bytes);
+        stream.write_all(&[if have { HAVE } else { NEED }])?;
+        stream.flush()?;
+        if have {
+            return Ok(true);
+        }
+        Some((parts, hash))
+    } else {
+        None
+    };
+    for chunk in bytes.chunks_mut(CHUNK) {
+        control.check()?;
+        stream.read_exact(chunk)?;
+    }
+    if let Some((parts, hash)) = missing {
+        parts
+            .save(hash, bytes)
+            .context("Cannot checkpoint this block")?;
+    }
+    Ok(false)
+}
+
+// Winsock can reset a pending read if the last writer drops its socket right
+// after flush. Allow the peer to consume VERIFIED (legacy) or the resume ACK
+// and return its close alert. Publication is already final at this point.
+fn finish<C, D>(stream: &mut rustls::StreamOwned<C, TcpStream>)
+where
+    C: std::ops::DerefMut<Target = rustls::ConnectionCommon<D>>,
+    D: rustls::SideData,
+{
+    stream.conn.send_close_notify();
+    if stream.flush().is_ok() && stream.sock.set_read_timeout(Some(RECEIPT_WAIT)).is_ok() {
+        let _ = stream.read(&mut [0]);
+    }
+}
+
 pub fn send(
     link: &Link<'_>,
     target: SocketAddrV4,
     code: &str,
     files: &[Source],
+    allow_resume: bool,
 ) -> Result<Receipt> {
     ensure!(lan::local(*target.ip()), "Choose a local address.");
     let (total, manifest) = batch::validate(files.iter().map(|file| &file.item))?;
@@ -185,24 +307,32 @@ pub fn send(
     let socket = TcpStream::connect_timeout(&peer, Duration::from_secs(8))
         .context("Cannot reach the receiver. Check its address, invitation and network.")?;
     let _guard = link.control.watch(&socket)?;
-    let (mut stream, compare) = tls::connect(socket, code)?;
+    let (mut stream, compare) = tls::connect(socket, code, allow_resume)?;
+    let resumable = stream.conn.alpn_protocol() == Some(tls::RESUME);
     tls::write_frame(&mut stream, &manifest)?;
     drop(manifest);
-    (link.update)(Stage::Waiting(compare));
+    (link.update)(Stage::Waiting { compare, resumable });
     stream
         .sock
         .set_read_timeout(Some(TIME_TO_DECIDE + IO_WAIT))?;
     let mut status = [0];
     stream.read_exact(&mut status)?;
     ensure!(
+        !resumable || status != [RESUME_UNAVAILABLE],
+        "Receiver cannot save resume data. Choose a different destination or turn off resume."
+    );
+    ensure!(
         status == [READY],
         "Receiver declined or the invitation expired."
     );
     stream.sock.set_read_timeout(Some(IO_WAIT))?;
-    let mut meter = Meter::new(link, total, files.len());
+    let mut meter = Meter::new(link, total, files.len(), resumable);
     for (index, source) in files.iter().enumerate() {
         let mut file = source.open()?;
-        let digest = meter.copy(&mut file, &mut stream, &source.item, index)?;
+        let digest = meter.copy(&source.item, index, |bytes| {
+            file.read_exact(bytes)?;
+            send_block(&mut stream, link.control, bytes, resumable)
+        })?;
         stream.write_all(&digest)?;
     }
     stream.flush()?;
@@ -216,8 +346,10 @@ pub fn send(
         status == [VERIFIED],
         "The receiver did not confirm the transfer."
     );
-    stream.conn.send_close_notify();
-    let _ = stream.flush();
+    if resumable {
+        let _ = stream.write_all(&[RECEIPT_ACK]);
+    }
+    finish(&mut stream);
     Ok(meter.receipt(peer, None))
 }
 
@@ -265,13 +397,20 @@ fn accept(
     }
     bail!("Invitation expired. Create a new one to receive files.");
 }
-pub fn receive(link: &Link<'_>, ip: Ipv4Addr, announce: bool, dest: &Path) -> Result<Receipt> {
+pub fn receive(
+    link: &Link<'_>,
+    ip: Ipv4Addr,
+    announce: bool,
+    dest: &Path,
+    allow_resume: bool,
+) -> Result<Receipt> {
     batch::space(dest, 0)?;
-    let identity = tls::Identity::create()?;
+    let identity = tls::Identity::create(allow_resume)?;
     let (socket, peer) = accept(link, ip, announce, &identity.code)?;
     let _guard = link.control.watch(&socket)?;
     (link.update)(Stage::Working("Checking the encrypted connection".into()));
     let (mut stream, compare) = identity.accept(socket)?;
+    let resumable = stream.conn.alpn_protocol() == Some(tls::RESUME);
     let bytes = tls::read_frame(&mut stream, batch::MAX_MANIFEST)?;
     let items: Vec<Item> = serde_json::from_slice(&bytes)?;
     let (total, _) = batch::validate(&items)?;
@@ -282,6 +421,7 @@ pub fn receive(link: &Link<'_>, ip: Ipv4Addr, announce: bool, dest: &Path) -> Re
         items: items.clone(),
         total,
         compare,
+        resumable,
     });
     if !link.control.approved()? {
         stream.write_all(&[REJECTED])?;
@@ -291,13 +431,40 @@ pub fn receive(link: &Link<'_>, ip: Ipv4Addr, announce: bool, dest: &Path) -> Re
     link.control.check()?;
     batch::space(dest, total)?;
     let staging = Staging::new(dest)?;
+    let mut cache = if resumable && total > 0 {
+        match resume::Cache::open(dest) {
+            Ok(cache) => Some(cache),
+            Err(error) => {
+                let _ = stream.write_all(&[RESUME_UNAVAILABLE]);
+                let _ = stream.flush();
+                return Err(error).context(
+                    "Cannot use the resume folder. Choose another destination or disable resume",
+                );
+            }
+        }
+    } else {
+        None
+    };
     stream.write_all(&[READY])?;
     stream.flush()?;
-    (link.update)(Stage::Working("Receiving files".into()));
-    let mut meter = Meter::new(link, total, items.len());
+    (link.update)(Stage::Working(if resumable {
+        "Checking for matching resume data".into()
+    } else {
+        "Receiving files".into()
+    }));
+    let mut meter = Meter::new(link, total, items.len(), resumable);
     for (index, item) in items.iter().enumerate() {
         let mut file = staging.file(item)?;
-        let digest = meter.copy(&mut stream, &mut file, item, index)?;
+        let mut parts = cache
+            .as_mut()
+            .filter(|_| item.bytes > 0)
+            .map(|c| c.file(item))
+            .transpose()?;
+        let digest = meter.copy(item, index, |bytes| {
+            let restored = receive_block(&mut stream, link.control, bytes, parts.as_deref_mut())?;
+            file.write_all(bytes)?;
+            Ok(restored)
+        })?;
         let mut expected = [0; 32];
         stream.read_exact(&mut expected)?;
         ensure!(
@@ -309,40 +476,64 @@ pub fn receive(link: &Link<'_>, ip: Ipv4Addr, announce: bool, dest: &Path) -> Re
     }
     link.control.check()?;
     let saved = staging.publish()?;
-    // Once published the local receipt is valid even if the peer disconnects.
-    let _ = stream.write_all(&[VERIFIED]);
-    stream.conn.send_close_notify();
-    let _ = stream.flush();
-    Ok(meter.receipt(peer, Some(saved)))
+    // Publication is final even if the connection drops. Keep checkpoints if
+    // the sender did not confirm receiving our receipt.
+    let delivered = stream
+        .write_all(&[VERIFIED])
+        .and_then(|_| stream.flush())
+        .is_ok();
+    let mut ack = [0];
+    let confirmed = !resumable
+        || (delivered
+            && stream.sock.set_read_timeout(Some(RECEIPT_WAIT)).is_ok()
+            && stream.read_exact(&mut ack).is_ok()
+            && ack == [RECEIPT_ACK]);
+    finish(&mut stream);
+    let mut receipt = meter.receipt(peer, Some(saved));
+    if let Some(cache) = cache {
+        if confirmed {
+            (link.update)(Stage::Working("Clearing verified resume data".into()));
+            receipt.cleanup_incomplete = !cache.retire(&link.control.cancel);
+        } else {
+            receipt.cleanup_incomplete = true;
+        }
+    }
+    Ok(receipt)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{fs, sync::mpsc};
+    #[derive(Clone, Copy)]
     enum Scenario {
         Accept,
         Reject,
         WrongCode,
         Changed,
+        Disconnect(u64),
     }
-    fn pair(scenario: Scenario) {
-        let dest = tempfile::tempdir().unwrap();
-        let source = tempfile::tempdir().unwrap();
-        let folder = source.path().join("Sample");
-        fs::create_dir(&folder).unwrap();
-        let file = folder.join("data.bin");
-        let contents = vec![42; CHUNK * 3 + 89];
-        fs::write(&file, &contents).unwrap();
-        fs::write(folder.join("empty.txt"), []).unwrap();
-        let (batch, _) = batch::collect(vec![folder], &[], &AtomicBool::new(false)).unwrap();
-        if matches!(scenario, Scenario::Changed) {
-            fs::write(file, [1, 2, 3]).unwrap();
-        }
+    fn children(dir: &Path) -> Vec<PathBuf> {
+        let mut paths: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        paths.sort();
+        paths
+    }
+    fn with_receiver<T>(
+        scenario: Scenario,
+        dest: &Path,
+        sender_resume: bool,
+        receiver_resume: bool,
+        run_sender: impl FnOnce(SocketAddrV4, String, mpsc::SyncSender<String>) -> T,
+    ) -> (T, Result<Receipt>) {
         let (tx, rx) = mpsc::sync_channel(1);
         let (codes, code_rx) = mpsc::sync_channel(1);
         let accept = !matches!(scenario, Scenario::Reject);
-        let root = dest.path().to_owned();
+        let root = dest.to_owned();
+        let before = children(dest);
+        let negotiated = sender_resume && receiver_resume;
         let worker = thread::spawn(move || {
             let receiver = Control::default();
             let update = |s| match s {
@@ -351,13 +542,21 @@ mod tests {
                     code,
                     ..
                 } => tx.send((addr, code)).unwrap(),
-                Stage::Approval { compare, .. } => {
+                Stage::Approval {
+                    compare, resumable, ..
+                } => {
+                    assert_eq!(resumable, negotiated);
                     assert_eq!(
                         code_rx.recv_timeout(Duration::from_secs(4)).unwrap(),
                         compare
                     );
-                    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+                    assert_eq!(children(&root), before);
                     receiver.decide(accept);
+                }
+                Stage::Progress { done, .. } if matches!(scenario, Scenario::Disconnect(at) if at == done) =>
+                {
+                    // Drop the live socket, not the user's cancel flag or a fabricated error.
+                    receiver.disconnect().unwrap();
                 }
                 _ => {}
             };
@@ -369,30 +568,66 @@ mod tests {
                 Ipv4Addr::LOCALHOST,
                 false,
                 &root,
+                receiver_resume,
             )
         });
         let (addr, mut code) = rx.recv_timeout(Duration::from_secs(8)).unwrap();
         if matches!(scenario, Scenario::WrongCode) {
             code = "invalid".into();
         }
-        let sender = Control::default();
-        let result = send(
-            &Link {
-                control: &sender,
-                update: &|s| {
-                    if let Stage::Waiting(key) = s {
-                        codes.send(key).unwrap();
-                    }
-                },
+        (run_sender(addr, code, codes), worker.join().unwrap())
+    }
+    fn exchange(
+        scenario: Scenario,
+        dest: &Path,
+        files: &[Source],
+        sender_resume: bool,
+        receiver_resume: bool,
+    ) -> (Result<Receipt>, Result<Receipt>) {
+        with_receiver(
+            scenario,
+            dest,
+            sender_resume,
+            receiver_resume,
+            |addr, code, codes| {
+                send(
+                    &Link {
+                        control: &Control::default(),
+                        update: &|s| {
+                            if let Stage::Waiting { compare, resumable } = s {
+                                assert_eq!(resumable, sender_resume && receiver_resume);
+                                codes.send(compare).unwrap();
+                            }
+                        },
+                    },
+                    addr,
+                    &code,
+                    files,
+                    sender_resume,
+                )
             },
-            addr,
-            &code,
-            &batch,
-        );
-        let received = worker.join().unwrap();
+        )
+    }
+    fn pair(scenario: Scenario) {
+        let dest = batch::fixture();
+        let source = batch::fixture();
+        let folder = source.path().join("Sample");
+        fs::create_dir(&folder).unwrap();
+        let file = folder.join("data.bin");
+        let contents = vec![42; CHUNK * 3 + 89];
+        fs::write(&file, &contents).unwrap();
+        fs::write(folder.join("empty.txt"), []).unwrap();
+        let (batch, _) = batch::collect(vec![folder], &[], &AtomicBool::new(false)).unwrap();
+        if matches!(scenario, Scenario::Changed) {
+            fs::write(file, [1, 2, 3]).unwrap();
+        }
+        let resume = matches!(scenario, Scenario::Reject | Scenario::WrongCode);
+        let (result, received) = exchange(scenario, dest.path(), &batch, true, resume);
         if matches!(scenario, Scenario::Accept) {
             assert_eq!(result.unwrap().total, contents.len() as u64);
-            let path = received.unwrap().saved.unwrap().join("Sample");
+            let received = received.unwrap();
+            assert_eq!(received.resumed, None);
+            let path = received.saved.unwrap().join("Sample");
             assert_eq!(fs::read(path.join("data.bin")).unwrap(), contents);
             assert_eq!(fs::metadata(path.join("empty.txt")).unwrap().len(), 0);
         } else {
@@ -415,6 +650,149 @@ mod tests {
     #[test]
     fn changed_source_rolls_back_partial_batch() {
         pair(Scenario::Changed)
+    }
+
+    fn offer(source: &Path) -> Vec<Source> {
+        batch::collect(children(source), &[], &AtomicBool::new(false))
+            .unwrap()
+            .0
+    }
+    fn interrupt(dest: &Path, files: &[Source]) -> Resumed {
+        let bytes = files[0].item.bytes + WINDOW as u64;
+        let (sent, received) = exchange(Scenario::Disconnect(bytes), dest, files, true, true);
+        assert!(sent.is_err() && received.is_err());
+        assert_eq!(children(dest), [dest.join(batch::PARTS_DIR)]);
+        Resumed { bytes, files: 1 }
+    }
+    fn retry(dest: &Path, files: &[Source], expected: Resumed) {
+        let (sent, received) = exchange(Scenario::Accept, dest, files, true, true);
+        let saved = received.unwrap();
+        assert_eq!(sent.unwrap().resumed, Some(expected));
+        assert_eq!(saved.resumed, Some(expected));
+        assert!(!saved.cleanup_incomplete);
+        let root = saved.saved.unwrap();
+        for file in files {
+            assert_eq!(
+                fs::read(root.join(file.item.name())).unwrap(),
+                fs::read(&file.path).unwrap()
+            );
+        }
+    }
+    #[test]
+    fn disconnect_then_reapprove_restores_whole_file_and_large_file_prefix_only_here() {
+        let source = batch::fixture();
+        let dest = batch::fixture();
+        let other = batch::fixture();
+        fs::write(source.path().join("first"), b"complete").unwrap();
+        fs::write(source.path().join("large"), vec![37; WINDOW + CHUNK + 89]).unwrap();
+        let restored = interrupt(dest.path(), &offer(source.path()));
+        let cache = dest.path().join(batch::PARTS_DIR);
+        assert_eq!(children(&cache).iter().filter(|p| p.is_dir()).count(), 2);
+
+        // Fresh controls, a fresh invitation and a rebuilt queue on every connection.
+        let (sent, received) = exchange(
+            Scenario::Reject,
+            dest.path(),
+            &offer(source.path()),
+            true,
+            true,
+        );
+        assert!(sent.is_err() && received.is_err());
+        retry(other.path(), &offer(source.path()), Resumed::default());
+        retry(dest.path(), &offer(source.path()), restored);
+        assert!(!cache.exists());
+        assert_eq!(children(dest.path()).len(), 1);
+    }
+    #[test]
+    fn stale_source_and_damaged_blocks_are_refetched_without_replacing_conflicts() {
+        let source = batch::fixture();
+        let dest = batch::fixture();
+        let first = source.path().join("first");
+        fs::write(&first, b"old").unwrap();
+        fs::write(source.path().join("large"), vec![87; WINDOW + 7]).unwrap();
+        interrupt(dest.path(), &offer(source.path()));
+        let cache = dest.path().join(batch::PARTS_DIR);
+        let mut blocks: Vec<_> = children(&cache)
+            .iter()
+            .filter(|p| p.is_dir())
+            .flat_map(|dir| children(dir))
+            .collect();
+        blocks.sort_by_key(|p| fs::metadata(p).unwrap().len());
+        let stale = fs::read(&blocks[0]).unwrap();
+        let mut corrupt = fs::read(&blocks[1]).unwrap();
+        *corrupt.last_mut().unwrap() ^= 1;
+        fs::write(&blocks[1], &corrupt).unwrap();
+        fs::write(&first, b"new").unwrap();
+        let restored = interrupt(dest.path(), &offer(source.path()));
+        retry(dest.path(), &offer(source.path()), restored);
+        assert_eq!(fs::read(&blocks[0]).unwrap(), stale);
+        assert_eq!(fs::read(&blocks[1]).unwrap(), corrupt);
+        let cancel = AtomicBool::new(false);
+        assert!(batch::collect(vec![blocks[0].clone()], &[], &cancel).is_err());
+        let (public, _) = batch::collect(vec![dest.path().to_owned()], &[], &cancel).unwrap();
+        assert_eq!(public.len(), 2);
+    }
+    #[test]
+    fn unacknowledged_receipt_retains_progress_without_replacing_published_files() {
+        let source = batch::fixture();
+        let dest = batch::fixture();
+        fs::write(source.path().join("first"), b"original").unwrap();
+        let files = offer(source.path());
+        let (_, received) = with_receiver(
+            Scenario::Accept,
+            dest.path(),
+            true,
+            true,
+            |addr, code, codes| {
+                // A real peer that receives VERIFIED, then closes instead of acknowledging.
+                let sender = Control::default();
+                let socket = TcpStream::connect_timeout(&addr.into(), IO_WAIT).unwrap();
+                let _guard = sender.watch(&socket).unwrap();
+                let (mut stream, compare) = tls::connect(socket, &code, true).unwrap();
+                let (_, manifest) = batch::validate([&files[0].item]).unwrap();
+                tls::write_frame(&mut stream, &manifest).unwrap();
+                codes.send(compare).unwrap();
+                let mut status = [0];
+                stream.read_exact(&mut status).unwrap();
+                assert_eq!(status, [READY]);
+                let bytes = fs::read(&files[0].path).unwrap();
+                assert!(!send_block(&mut stream, &sender, &bytes, true).unwrap());
+                stream.write_all(&Sha256::digest(&bytes)).unwrap();
+                stream.flush().unwrap();
+                stream.read_exact(&mut status).unwrap();
+                assert_eq!(status, [VERIFIED]);
+                stream.conn.send_close_notify();
+                stream.flush().unwrap();
+            },
+        );
+        let received = received.unwrap();
+        assert!(received.cleanup_incomplete);
+        let original = received.saved.unwrap().join("first");
+        fs::write(&original, b"user edit").unwrap();
+        retry(dest.path(), &files, Resumed { files: 1, bytes: 8 });
+        assert_eq!(fs::read(original).unwrap(), b"user edit");
+        assert_eq!(children(dest.path()).len(), 2);
+    }
+    #[test]
+    fn occupied_resume_path_never_overwrites_and_legacy_sender_can_still_transfer() {
+        let source = batch::fixture();
+        let dest = batch::fixture();
+        let conflict = dest.path().join(batch::PARTS_DIR);
+        fs::write(&conflict, b"unrelated").unwrap();
+        fs::write(source.path().join("sample"), b"new data").unwrap();
+        let files = offer(source.path());
+        let (sent, received) = exchange(Scenario::Accept, dest.path(), &files, true, true);
+        assert!(sent.is_err() && received.is_err());
+        assert_eq!(children(dest.path()), std::slice::from_ref(&conflict));
+        let (sent, received) = exchange(Scenario::Accept, dest.path(), &files, false, true);
+        let received = received.unwrap();
+        assert_eq!(sent.unwrap().resumed, None);
+        assert_eq!(received.resumed, None);
+        assert_eq!(
+            fs::read(received.saved.unwrap().join("sample")).unwrap(),
+            b"new data"
+        );
+        assert_eq!(fs::read(conflict).unwrap(), b"unrelated");
     }
     #[test]
     fn a_decline_is_final_and_cancellation_unblocks_approval() {
