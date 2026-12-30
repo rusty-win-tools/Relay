@@ -1,6 +1,7 @@
-pub fn pixels(name: &str) -> Vec<u8> {
-    type Segment = (i16, i16, i16, i16);
-    let (color, lines): ([u8; 3], &[Segment]) = match name {
+type Segment = (i16, i16, i16, i16);
+
+pub(super) fn design(name: &str) -> ([u8; 3], &'static [Segment]) {
+    match name {
         "Recall" => (
             [95, 230, 197],
             &[
@@ -78,7 +79,11 @@ pub fn pixels(name: &str) -> Vec<u8> {
                 (14, 42, 24, 52),
             ],
         ),
-    };
+    }
+}
+
+pub fn pixels(name: &str) -> Vec<u8> {
+    let (color, lines) = design(name);
     let mut pixels = Vec::with_capacity(64 * 64 * 4);
     for y in 0..64 {
         for x in 0..64 {
