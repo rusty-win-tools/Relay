@@ -1,4 +1,4 @@
-use crate::lan::MAGIC;
+use crate::lan::{MAGIC, NEARBY};
 use anyhow::{Result, ensure};
 use rustls::{
     ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection, StreamOwned,
@@ -17,6 +17,14 @@ const MAX_CERT: usize = 8192;
 pub const RESUME: &[u8] = b"relay-resume-v1";
 type Client = StreamOwned<ClientConnection, TcpStream>;
 type Server = StreamOwned<ServerConnection, TcpStream>;
+
+pub type Pin = [u8; 32];
+
+#[derive(Clone, Copy)]
+pub enum Check<'a> {
+    Invitation(&'a str),
+    Nearby(&'a Pin),
+}
 
 fn format(bytes: &[u8]) -> String {
     bytes
@@ -77,12 +85,18 @@ impl Identity {
             code,
         })
     }
-    pub fn accept(self, mut stream: TcpStream) -> Result<(Server, String)> {
+    pub fn pin(&self) -> Pin {
+        Sha256::digest(&self.der).into()
+    }
+    pub fn accept(&self, mut stream: TcpStream, nearby: bool) -> Result<(Server, String)> {
         let mut hello = [0; 8];
         stream.read_exact(&mut hello)?;
-        ensure!(&hello == MAGIC, "This is not a Relay sender.");
+        ensure!(
+            &hello == if nearby { NEARBY } else { MAGIC },
+            "This is not a compatible Relay sender."
+        );
         write_frame(&mut stream, self.der.as_ref())?;
-        let mut conn = ServerConnection::new(self.config)?;
+        let mut conn = ServerConnection::new(self.config.clone())?;
         while conn.is_handshaking() {
             conn.complete_io(&mut stream)?;
         }
@@ -90,13 +104,22 @@ impl Identity {
         Ok((StreamOwned::new(conn, stream), format(&comparison)))
     }
 }
-pub fn connect(mut stream: TcpStream, code: &str, resume: bool) -> Result<(Client, String)> {
-    stream.write_all(MAGIC)?;
+pub fn connect(mut stream: TcpStream, check: Check<'_>, resume: bool) -> Result<(Client, String)> {
+    stream.write_all(match check {
+        Check::Invitation(_) => MAGIC,
+        Check::Nearby(_) => NEARBY,
+    })?;
     let der = read_frame(&mut stream, MAX_CERT)?;
-    ensure!(
-        normalize(&fingerprint(&der)) == normalize(code),
-        "Receiver code mismatch. No file names or contents were sent."
-    );
+    match check {
+        Check::Invitation(code) => ensure!(
+            normalize(&fingerprint(&der)) == normalize(code),
+            "Receiver code mismatch. No file names or contents were sent."
+        ),
+        Check::Nearby(pin) => ensure!(
+            Sha256::digest(&der).as_slice() == pin,
+            "The nearby device changed. Select it again. No file names or contents were sent."
+        ),
+    }
     let mut roots = RootCertStore::empty();
     roots.add(CertificateDer::from(der))?;
     let mut config = ClientConfig::builder_with_provider(Arc::new(

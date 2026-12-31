@@ -26,33 +26,53 @@ Run Relay on **both PCs**. The sender and receiver can use different architectur
 
 ## Send your first folder
 
-1. **On the receiving PC**, open **Receive**, click **Choose folder** and select
-   the local IPv4 address for the network both PCs share. Choose **Create
-   invitation**. It lasts five minutes or one connection, whichever comes first.
-2. **On the sending PC**, drop a folder onto **Send** or use **Add files** and
-   **Add folder**. Enter `address:port` in the first box and the invitation code
-   in the second. Choose **Review offer**, check the list and select **Send offer**.
-3. **Compare the second code on both screens.** The receiving PC now shows
-   names and sizes. Only choose **Match and accept** if the codes and the
-   expected files match. Decline or wait two minutes to let the offer expire.
-4. **Open Activity** to see the verified receipt. On the receiver, **Open folder**
+1. **On the receiving PC**, open **Receive**, check your device name, choose a
+   destination and select **Share and receive**. Relay remembers this choice.
+   Leave it open on any page. You don't need to create a new invitation after
+   each transfer, decline or restart.
+2. **On the sending PC**, open **Send**. Nearby PCs appear automatically on
+   the rings and in the list. Drop a folder, click the other PC and review
+   your files. Or select the PC first and use **Add files** or **Add folder**.
+   You can send while hidden.
+3. **Choose Connect and compare both screens.** Check the live code directly
+   with the other person. If it matches, choose **Codes match - send offer**
+   on the sender. No address or code to type. Only now does the receiver see
+   the file names and sizes.
+4. **Review the incoming offer.** Check the code, file list and destination,
+   then choose **Accept files** or **Decline**. A comparison or offer expires
+   after two minutes. Each transfer needs a new decision.
+5. **Open Activity** to see the verified receipt. On the receiver, **Open folder**
    takes you straight to the new `Relay-...` directory. Existing files are not
    overwritten.
 
-**Trying it on one PC?** Open two instances. On the receiver, select `127.0.0.1`
-(**This PC only**). On the sender, enter the displayed address, port and code.
+**No device showing up?** Check that both PCs have Relay open on the same
+local network, the receiver is visible, and the network allows communication
+between clients. The radar shows up to six PCs; scroll the list for more.
+The rings show discovery, not physical distance. A **Busy** PC is already
+handling a request. Wait for **Ready** and select it again.
+
+**One-time invitation.** For older versions, blocked broadcasts or a single
+adapter, choose **Receive**, select a folder and the local IPv4 address, then
+**Create invitation**. On the sender, choose **Send > Use invitation** and
+enter `address:port` and the code. If the invitation was announced, you can
+choose its **Code** row and enter just the code. Choose **Send offer** and
+compare the new code on both screens before accepting. An invitation lasts
+five minutes or one connection. For a test on one PC, use two instances and
+the manual `127.0.0.1` (**This PC only**) address. The radar ignores this PC.
 
 ## Resume after a disconnect
 
 1. **Before the first transfer**, select **Keep and resume interrupted
-   transfers** on Receive (off by default). Leave **Allow the receiver to keep
-   and resume interrupted transfers** checked on Send. Use a private local
+   transfers** on Receive before enabling sharing (off by default). Leave
+   **Allow the receiver to keep and resume interrupted data** checked in
+   the sender's review. Use a private local
    destination with room for both the new files and the checkpoints — about
    twice the offer size, plus filesystem overhead.
 2. After a disconnect or **Cancel**, choose the **same destination** and turn
-   resume back on if you restarted Relay. Create a **new invitation**. On Send,
-   keep the queue or add the same files again, enter the new address and code,
-   and review the offer. Compare the new second code and accept again. Relay
+   resume back on if you restarted Relay. Stop sharing to change settings,
+   then enable sharing again. On Send, keep the queue or add the same files,
+   select the device again (or use a new one-time invitation), and review the
+   offer. Compare the fresh code and accept again. Relay
    never reconnects or approves automatically.
 3. Progress and **Activity** show bytes reused and entire files skipped. Relay
    rereads the sources, but sends no file payload for verified matches. Large
@@ -68,17 +88,36 @@ to a new folder, never over the old one.
 
 ## Connections and privacy
 
-The receiver listens on a temporary TCP port on the selected adapter. To use
-**Find nearby**, enable **Announce this invitation to nearby Relay users** before
-creating the invitation. Relay broadcasts a protocol marker and port over UDP
-45439, never the invitation code. The sender listens for up to four seconds.
-If the network blocks broadcasts, enter the displayed address and port manually.
-Both computers must still be able to reach one another.
+Relay starts **hidden**. The radar listens for Relay announcements on UDP
+45439, not for arbitrary devices. It does not scan hosts. Enabling **Share
+and receive** opens a temporary TCP port on each eligible private or
+link-local IPv4 adapter, including eligible virtual adapters. Relay refreshes
+the list when networks change. It broadcasts the chosen display name,
+availability, protocol, port and public certificate fingerprint on those
+networks. Nearby PCs can also see your local address. No private key,
+invitation code, destination or file list is broadcast. A hidden sender uses
+the generic name `Windows PC` when connecting.
 
-The invitation code identifies the receiver's temporary certificate by a
-shortened SHA-256 fingerprint. The sender checks it before sharing the file
-list over TLS 1.3. The second code belongs to that connection. Compare it
-directly; a familiar device name or address alone does not identify a sender.
+The name and receive folder are stored in `%LOCALAPPDATA%\Relay\nearby.json`.
+**Stop sharing** closes nearby listeners and removes that preference.
+Closing the app stops networking; it does not install a service or start
+Relay with Windows. A PC that stops announcing drops off the radar after
+about six seconds. Only one transfer runs at a time. No approval is saved.
+Only the first Relay window handles nearby requests. Additional windows
+can still use one-time invitations. If the saved folder is unavailable on
+startup, Relay stays hidden. Choose a new folder or **Forget settings**.
+
+Nearby mode checks the full SHA-256 fingerprint from the selected announcement
+against the certificate used for TLS 1.3. This binds the connection to that
+selection, **not** to a trusted person: announcements and names are unverified.
+Compare the connection-specific code on both screens before sending the
+offer and before accepting it. Cancel if the codes differ. A fresh certificate
+is created each time sharing is enabled or the app restarts.
+
+Manual invitations use a separate temporary certificate. The invitation code
+is its shortened SHA-256 fingerprint, which the sender checks before sharing
+the file list over TLS. Optional one-time announcements send only a protocol
+marker and port. Both PCs must still be able to reach one another.
 
 Relay negotiates optional resume support through TLS ALPN. Only after approval
 does the sender provide block SHA-256 digests over TLS. The receiver checks
@@ -130,15 +169,16 @@ For x64 the locked TLS dependency supports prebuilt NASM objects. Keep CMake
 and NASM available if building its assembly from source.
 
 Run `cargo test --locked` for isolated fixtures and loopback tests, including
-socket disconnects, fresh approvals, corrupted checkpoints and lost receipt
+discovery, saved visibility, certificate changes, fresh approvals, socket
+disconnects, corrupted checkpoints and lost receipt
 acknowledgements. Run `.\release.ps1` in PowerShell to check formatting, run
 tests and Clippy, and verify `dist\Relay-windows-<arch>.zip`. To cross-build,
 install the matching Rust target and MSVC libraries and use `-Architecture arm64`
 or `-Architecture x64`. Cross-builds compile tests without executing them.
-GitHub Actions checks pull requests and `main` on both native architectures.
-Passing `main` builds publish a versioned GitHub Release.
+The GitHub Actions workflow targets both native architectures. Its release
+job requires a merged pull request at the tip of `main` and passing checks.
 [Microsoft Store packaging and submission](https://github.com/rusty-win-tools/Relay/blob/main/store/README.md)
-use the same verified binaries.
+use the same verified binaries and require separate owner approval to submit.
 
 ### Build the Windows installer
 

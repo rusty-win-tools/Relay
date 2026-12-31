@@ -1,4 +1,4 @@
-use crate::{Relay, Stage, Update, lan, resume, tls, transfer};
+use crate::{Relay, Stage, Update, batch::Item, lan, radar, resume, transfer};
 use pulse_ui::{self as p, egui::*, native};
 use std::{
     sync::Arc,
@@ -14,82 +14,127 @@ fn code(ui: &mut Ui, t: p::Palette, value: &str) {
         .selectable(true),
     );
 }
+fn comparison(ui: &mut Ui, t: p::Palette, compare: &str, expires: Instant) {
+    ui.horizontal(|ui| {
+        code(ui, t, compare);
+        let seconds = expires
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .div_ceil(1000);
+        ui.label(p::small(
+            t,
+            format!("Expires in {}:{:02}", seconds / 60, seconds % 60),
+        ));
+    });
+    ui.ctx().request_repaint_after(Duration::from_secs(1));
+}
+
+pub fn offer_list<'a>(
+    ui: &mut Ui,
+    t: p::Palette,
+    count: usize,
+    rows: f32,
+    item_at: impl Fn(usize) -> &'a Item,
+) {
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = p::UNIT;
+        let height = rows * (p::ROW + p::UNIT) - p::UNIT;
+        ScrollArea::vertical()
+            .max_height(height)
+            .show_rows(ui, p::ROW, count, |ui, range| {
+                for i in range {
+                    let item = item_at(i);
+                    let name = item.name();
+                    p::row(
+                        ui,
+                        t,
+                        &[
+                            (&name, 0.74, Align::Min),
+                            (&p::bytes(item.bytes), 0.26, Align::Max),
+                        ],
+                        false,
+                        false,
+                    )
+                    .on_hover_text(name);
+                }
+            });
+    });
+}
+
 impl Relay {
     pub fn sender(&mut self, ui: &mut Ui) {
         let t = self.shell.t;
-        p::panel(ui, t, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(p::section("Receiver"));
-                if ui.button("Find nearby").clicked() {
-                    self.run(
-                        ui.ctx(),
-                        "Listening for invitations for four seconds",
-                        |link| lan::nearby(&link.control.cancel).map(Update::Peers),
-                    );
+        ScrollArea::vertical().id_salt("send").show(ui, |ui| {
+            p::panel(ui, t, |ui| {
+                let live = self.radar.networks > 0 && self.radar.issue.is_none();
+                if let Some(device) = radar::chooser(ui, t, self.radar.roster.devices(), live) {
+                    if device.busy {
+                        self.shell
+                            .notice("This PC is busy. Choose it when it is ready.");
+                    } else {
+                        self.review(Some(device));
+                    }
                 }
-                if !self.peers.is_empty() {
-                    ComboBox::from_id_salt("peers")
-                        .selected_text(format!("{} nearby", self.peers.len()))
-                        .show_ui(ui, |ui| {
-                            for addr in &self.peers {
-                                if ui
-                                    .selectable_value(
-                                        &mut self.address,
-                                        addr.to_string(),
-                                        addr.to_string(),
-                                    )
-                                    .changed()
-                                {
-                                    self.code.clear();
-                                }
-                            }
-                        });
-                }
-            });
-            ui.label(p::small(
-                t,
-                "Enter the address and invitation code shown on the other PC.",
-            ));
-            ui.horizontal(|ui| {
-                let width = (ui.available_width() - 176.) * 0.5;
-                for (text, hint) in [
-                    (&mut self.address, "IPv4 address:port"),
-                    (&mut self.code, "XXXX-XXXX-XXXX-XXXX"),
-                ] {
-                    ui.add(
-                        TextEdit::singleline(text)
-                            .desired_width(width)
-                            .margin(Margin::symmetric(10, 8))
-                            .char_limit(32)
-                            .hint_text(hint),
-                    );
-                }
-                let key = tls::normalize(&self.code);
-                let ready = !self.files.is_empty()
-                    && !self.address.is_empty()
-                    && key.len() == 16
-                    && key.bytes().all(|b| b.is_ascii_hexdigit());
-                if ui
-                    .add_enabled_ui(ready, |ui| p::primary(ui, t, "Review offer"))
-                    .inner
-                    .clicked()
-                {
-                    self.send_confirm = true;
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if self.sharing {
+                        let status = if self.radar.visible == 0 {
+                            "Not visible"
+                        } else {
+                            "Visible"
+                        };
+                        p::badge(ui, t, status);
+                        ui.add(Label::new(p::small(t, &self.device_name)).truncate());
+                        if ui.button("Stop sharing").clicked() {
+                            self.hide();
+                        }
+                    } else if !self.service.primary() {
+                        ui.label(p::small(
+                            t,
+                            "Use the first Relay window for nearby sharing.",
+                        ));
+                    } else {
+                        if ui.button("Share and receive").clicked() {
+                            self.page = 1;
+                        }
+                        ui.label(p::small(t, "You can send while hidden."));
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Use invitation").clicked() {
+                            self.review(None);
+                        }
+                    });
+                });
+                if let Some(issue) = &self.radar.issue {
+                    ui.colored_label(t.warning, issue);
                 }
             });
-            ui.checkbox(
-                &mut self.allow_resume,
-                "Allow the receiver to keep and resume interrupted transfers",
-            );
+            self.queue(ui);
         });
+    }
+    fn queue(&mut self, ui: &mut Ui) {
+        let t = self.shell.t;
         if self.files.is_empty() {
-            p::empty(
-                ui,
-                t,
-                "\u{e8b7}",
-                "Drop files and folders here",
-                "Choose up to 2,048 files. Names and sizes are shown for review before sending.",
-            );
+            let title = "Drop files and folders here";
+            let hint = "Add files or choose a nearby PC first. Nothing is sent until you confirm.";
+            if ui.ctx().content_rect().height() < 620. {
+                p::panel(ui, t, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("\u{e8b7}")
+                                .font(p::symbol(32.))
+                                .color(t.accent),
+                        );
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = p::UNIT;
+                            ui.label(p::section(title));
+                            ui.label(p::small(t, hint));
+                        });
+                    });
+                });
+            } else {
+                p::empty(ui, t, "\u{e8b7}", title, hint);
+            }
             return;
         }
         ui.horizontal(|ui| {
@@ -121,41 +166,44 @@ impl Relay {
             true,
             false,
         );
-        ScrollArea::vertical().show_rows(ui, p::ROW, self.files.len(), |ui, range| {
-            for i in range {
-                let file = &self.files[i];
-                let r = p::row(
-                    ui,
-                    t,
-                    &[
-                        (&file.item.name(), 0.62, Align::Min),
-                        (&p::bytes(file.item.bytes), 0.2, Align::Max),
-                        ("Remove", 0.18, Align::Max),
-                    ],
-                    false,
-                    false,
-                );
-                if r.clicked()
-                    && r.interact_pointer_pos()
-                        .is_some_and(|pos| pos.x > r.rect.right() - r.rect.width() * 0.18)
-                {
-                    remove = Some(i);
-                }
-                r.context_menu(|ui| {
-                    if ui.button("Remove from queue").clicked() {
+        ScrollArea::vertical()
+            .id_salt("queue")
+            .max_height((ui.ctx().content_rect().height() - 520.).max(142.))
+            .show_rows(ui, p::ROW, self.files.len(), |ui, range| {
+                for i in range {
+                    let file = &self.files[i];
+                    let r = p::row(
+                        ui,
+                        t,
+                        &[
+                            (&file.item.name(), 0.62, Align::Min),
+                            (&p::bytes(file.item.bytes), 0.2, Align::Max),
+                            ("Remove", 0.18, Align::Max),
+                        ],
+                        false,
+                        false,
+                    );
+                    if r.clicked()
+                        && r.interact_pointer_pos()
+                            .is_some_and(|pos| pos.x > r.rect.right() - r.rect.width() * 0.18)
+                    {
                         remove = Some(i);
-                        ui.close();
                     }
-                    if ui.button("Show in Explorer").clicked() {
-                        if let Err(e) = native::reveal(&file.path) {
-                            self.shell.notice(e.to_string());
+                    r.context_menu(|ui| {
+                        if ui.button("Remove from queue").clicked() {
+                            remove = Some(i);
+                            ui.close();
                         }
-                        ui.close();
-                    }
-                });
-                r.on_hover_text(file.path.display().to_string());
-            }
-        });
+                        if ui.button("Show in Explorer").clicked() {
+                            if let Err(e) = native::reveal(&file.path) {
+                                self.shell.notice(e.to_string());
+                            }
+                            ui.close();
+                        }
+                    });
+                    r.on_hover_text(file.path.display().to_string());
+                }
+            });
         if let Some(i) = remove {
             self.queue_size -= Arc::make_mut(&mut self.files).remove(i).item.bytes;
         }
@@ -164,9 +212,26 @@ impl Relay {
         let t = self.shell.t;
         ScrollArea::vertical().show(ui, |ui| {
             p::panel(ui, t, |ui| {
-                ui.label(p::section("Destination"));
                 ui.horizontal(|ui| {
-                    if ui.button("Choose folder").clicked()
+                    ui.label(p::section("Share and receive"));
+                    p::badge(ui, t, if !self.sharing { "Hidden" } else if self.radar.visible > 0 { "Visible" } else { "Waiting for network" });
+                });
+                ui.label(p::small(t, "Stay available while Relay is open, including after a restart. Nearby PCs see your name on connected local networks. You approve every offer."));
+                if self.paused {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(t.warning, "Saved settings unavailable. Choose a folder or forget them.");
+                        if ui.button("Forget settings").clicked() {
+                            self.hide();
+                        }
+                    });
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Device name");
+                    ui.add_enabled(!self.sharing, TextEdit::singleline(&mut self.device_name)
+                        .char_limit(lan::MAX_NAME).desired_width(264.).hint_text("Name shown on other PCs"));
+                });
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!self.sharing, Button::new("Choose folder")).clicked()
                         && let Some(dest) = rfd::FileDialog::new().pick_folder()
                     {
                         self.dest = Some(dest);
@@ -179,7 +244,7 @@ impl Relay {
                 });
                 ui.label(p::small(t, "Each transfer is saved in a new folder. Existing files are never replaced."));
                 ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut self.keep_progress, "Keep and resume interrupted transfers");
+                    ui.add_enabled(!self.sharing, Checkbox::new(&mut self.keep_progress, "Keep and resume interrupted transfers"));
                     if let Some(dest) = &self.dest
                         && ui.button("Open resume folder").clicked()
                         && let Err(e) = resume::folder(dest)
@@ -189,11 +254,32 @@ impl Relay {
                     }
                 });
                 if self.keep_progress {
-                    ui.label(p::small(t, "Saves unencrypted blocks in .relay-resume-v1 here. Allow up to twice the transfer size. Retry with this folder, a new invitation and fresh approval."));
+                    ui.label(p::small(t, "Saves unencrypted blocks in .relay-resume-v1 here. Allow up to twice the transfer size. Retry with this folder and fresh approval. This setting resets on exit."));
+                }
+                ui.horizontal_wrapped(|ui| {
+                    if self.sharing {
+                        if ui.button("Stop sharing").clicked() {
+                            self.hide();
+                        }
+                        ui.label(p::small(t, "Stop to change your details or forget the saved settings."));
+                    } else if !self.service.primary() {
+                        ui.label(p::small(t, "Nearby sharing is unavailable in this window. Use a one-time invitation below."));
+                    } else if ui.add_enabled_ui(self.dest.is_some(), |ui| p::primary(ui, t, "Share and receive")).inner.clicked() {
+                        match self.enable_sharing() {
+                            Ok(()) => self.page = 0,
+                            Err(e) => self.failure = Some(format!("{e:#}")),
+                        }
+                    } else {
+                        ui.label(p::small(t, "Remembers this name and folder on this PC."));
+                    }
+                });
+                if let Some(issue) = &self.radar.issue {
+                    ui.colored_label(t.warning, issue);
                 }
             });
             p::panel(ui, t, |ui| {
-                ui.label(p::section("Network"));
+                ui.label(p::section("One-time invitation"));
+                ui.label(p::small(t, "For older versions or networks that block discovery. Only this adapter listens for the invitation."));
                 ui.horizontal(|ui| {
                     ComboBox::from_id_salt("local")
                         .selected_text(self.ip.to_string())
@@ -205,12 +291,12 @@ impl Relay {
                     ui.label(if self.ip.is_loopback() { "This PC only" } else { "Local IPv4 address" });
                 });
                 ui.add_enabled_ui(!self.ip.is_loopback(), |ui| {
-                    ui.checkbox(&mut self.discoverable, "Announce this invitation to nearby Relay users")
+                    ui.checkbox(&mut self.announce_invite, "Announce this invitation to nearby Relay users")
                 });
-                ui.label(p::small(t, "Only the selected interface listens. Discovery sends the address and port, never the code. The invitation expires after five minutes or one connection."));
+                ui.label(p::small(t, "The invitation expires after five minutes or one connection. The code stays private."));
                 if ui.add_enabled_ui(self.dest.is_some(), |ui| p::primary(ui, t, "Create invitation")).inner.clicked() {
                     let dest = self.dest.clone().unwrap();
-                    let (ip, announce, resume) = (self.ip, self.discoverable, self.keep_progress);
+                    let (ip, announce, resume) = (self.ip, self.announce_invite, self.keep_progress);
                     self.run(ui.ctx(), "Preparing a single-use invitation", move |link| {
                         transfer::receive(&link, ip, announce, &dest, resume).map(Update::Done)
                     });
@@ -241,7 +327,7 @@ impl Relay {
                 expires,
             } => p::panel(ui, t, |ui| {
                 ui.label(p::section("Ready for one sender"));
-                ui.label("Enter this address and invitation code in Send on the other PC.");
+                ui.label("On the other PC, choose Send > Use invitation and enter these details.");
                 code(ui, t, &endpoint.to_string());
                 code(ui, t, value);
                 let seconds = expires.saturating_duration_since(Instant::now()).as_secs();
@@ -260,6 +346,43 @@ impl Relay {
                 ));
                 ui.ctx().request_repaint_after(Duration::from_secs(1));
             }),
+            Stage::Comparing {
+                peer,
+                name,
+                compare,
+                sending,
+                expires,
+            } => {
+                if Instant::now() >= *expires {
+                    job.control.stop();
+                    return;
+                }
+                let modal = Modal::new("compare".into()).frame(p::card(t)).show(ui.ctx(), |ui| {
+                    ui.set_width(440.);
+                    ui.label(p::section(if *sending { "Check both screens" } else { "Nearby sharing request" }));
+                    ui.label(format!("{name}   /   {}", peer.ip()));
+                    comparison(ui, t, compare, *expires);
+                    if *sending {
+                        ui.label("Only continue if the other PC shows this same code. It will then see the file names and sizes for review.");
+                        ui.horizontal(|ui| {
+                            if p::primary(ui, t, "Codes match - send offer").clicked() {
+                                job.control.decide(true);
+                            }
+                            if ui.button("Cancel").clicked() {
+                                job.control.stop();
+                            }
+                        });
+                    } else {
+                        ui.label("Check this code with the sender. Once they confirm, you can review and accept or decline the files.");
+                        if ui.button("Decline request").clicked() {
+                            job.control.stop();
+                        }
+                    }
+                });
+                if modal.should_close() {
+                    job.control.stop();
+                }
+            }
             Stage::Waiting { compare, resumable } => p::panel(ui, t, |ui| {
                 ui.label(p::section("Waiting for approval"));
                 ui.label("Check that this number matches the Receive screen. Only names and sizes have been shared.");
@@ -275,26 +398,46 @@ impl Relay {
             }),
             Stage::Approval {
                 peer,
+                name,
                 items,
                 total,
                 compare,
                 resumable,
+                expires,
             } => {
-                p::panel(ui, t, |ui| {
-                    ui.label(p::section(format!(
-                        "{} files   /   {}   /   From {peer}",
-                        items.len(),
-                        p::bytes(*total)
-                    )));
-                    ui.label("Accept only if the sender shows the same comparison code.");
-                    code(ui, t, compare);
-                    if let Some(dest) = &self.dest {
+                let modal = Modal::new("approval".into())
+                    .frame(p::card(t))
+                    .show(ui.ctx(), |ui| {
+                        ui.set_width(520.);
+                        ui.label(p::section(format!(
+                            "Receive {} files   /   {}",
+                            items.len(),
+                            p::bytes(*total)
+                        )));
                         ui.add(
-                            Label::new(p::small(t, format!("Save under {}", dest.display())))
-                                .truncate(),
+                            Label::new(format!(
+                                "From {}   /   {}",
+                                name.as_deref().unwrap_or("Sender"),
+                                peer.ip()
+                            ))
+                            .truncate(),
                         );
-                    }
-                    ui.label(p::small(
+                        comparison(ui, t, compare, *expires);
+                        ui.label(
+                            "Accept only if the sender shows this code and you expect these files.",
+                        );
+                        let rows = ((ui.ctx().content_rect().height() - 346.) / (p::ROW + p::UNIT))
+                            .floor()
+                            .clamp(2., 6.);
+                        offer_list(ui, t, items.len(), rows, |i| &items[i]);
+                        if let Some(dest) = &self.dest {
+                            ui.add(
+                                Label::new(p::small(t, format!("Save under {}", dest.display())))
+                                    .truncate(),
+                            )
+                            .on_hover_text(dest.display().to_string());
+                        }
+                        ui.label(p::small(
                         t,
                         if *resumable {
                             "Resume enabled. Verify saved blocks and keep progress if interrupted."
@@ -302,32 +445,18 @@ impl Relay {
                             "Starting fresh. Resume is off or unavailable on one PC."
                         },
                     ));
-                    ui.horizontal(|ui| {
-                        if p::primary(ui, t, "Match and accept").clicked() {
-                            job.control.decide(true);
-                        }
-                        if ui.button("Decline").clicked() {
-                            job.control.decide(false);
-                        }
+                        ui.horizontal(|ui| {
+                            if p::primary(ui, t, "Accept files").clicked() {
+                                job.control.decide(true);
+                            }
+                            if ui.button("Decline").clicked() {
+                                job.control.decide(false);
+                            }
+                        });
                     });
-                });
-                ui.spacing_mut().item_spacing.y = p::UNIT;
-                ScrollArea::vertical().show_rows(ui, p::ROW, items.len(), |ui, range| {
-                    for i in range {
-                        let item = &items[i];
-                        p::row(
-                            ui,
-                            t,
-                            &[
-                                (&item.name(), 0.78, Align::Min),
-                                (&p::bytes(item.bytes), 0.22, Align::Max),
-                            ],
-                            false,
-                            false,
-                        )
-                        .on_hover_text(item.name());
-                    }
-                });
+                if modal.should_close() {
+                    job.control.decide(false);
+                }
             }
             Stage::Progress {
                 file,
@@ -428,11 +557,11 @@ impl Relay {
         let t = self.shell.t;
         ScrollArea::vertical().show(ui,|ui|{
             for (title,text) in [
-                ("1   Create an invitation","On the receiving PC choose Receive, a destination and your local IPv4 address. Turn on announcements to appear in Find nearby."),
-                ("2   Review and send","On the sending PC add files or folders, choose a nearby invitation or enter its address, then type the invitation code and review the list."),
-                ("3   Check both screens","Match the second code on both PCs before accepting. Files are sent over TLS 1.3 and verified before the receiver publishes the new folder."),
-                ("Resume after a disconnect","Enable resume on both PCs before the first transfer. For each retry, choose the same destination and files, create a new invitation and compare codes again. Relay checks saved blocks and sends only missing data. To discard progress, open the resume folder from Receive and remove it when idle."),
-                ("Connection tips","Use the same private network on both devices. If discovery is blocked, use the displayed address and port. A failed or expired invitation requires a new code."),
+                ("1   Get ready to receive","Choose Receive, set your device name and folder, then choose Share and receive. This PC stays visible while Relay runs, even after you reopen it. Stop sharing to go back to hidden."),
+                ("2   Choose a PC","On Send, drop files and folders or choose a PC on the radar first. Review the list, then Connect. You do not have to be visible to send."),
+                ("3   Check both screens","Verify the same live code on both screens before the sender shares the file list. Review names and sizes before choosing Accept files. Every transfer needs fresh approval. No files are saved if you decline."),
+                ("Resume after a disconnect","Enable resume on both PCs before starting. Retry with the same destination and files, compare codes and approve again. Relay checks saved blocks and sends only missing data. Open the resume folder from Receive to discard progress when idle."),
+                ("Use an invitation instead","On networks that block discovery or with older versions, choose Receive > Create invitation. On the other PC, choose Send > Use invitation and enter the address and code. Compare both screens before accepting."),
             ]{p::panel(ui,t,|ui|{ui.label(p::section(title));ui.label(text);});}
         });
     }

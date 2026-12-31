@@ -1,15 +1,17 @@
 #![windows_subsystem = "windows"]
 mod batch;
 mod lan;
+mod nearby;
+mod radar;
 mod resume;
 mod tls;
 mod transfer;
 mod views;
-use anyhow::Result;
+use anyhow::{Context as _, Result, ensure};
 use pulse_ui::{self as p, eframe, egui::*};
 use std::{
     collections::VecDeque,
-    net::{Ipv4Addr, SocketAddrV4},
+    net::Ipv4Addr,
     path::PathBuf,
     sync::{Arc, atomic::Ordering},
     thread,
@@ -25,7 +27,6 @@ const PAGES: [(&str, &str); 4] = [
 enum Update {
     Status(Stage),
     Files(Vec<batch::Source>, u64),
-    Peers(Vec<SocketAddrV4>),
     Done(Receipt),
     Error(String),
 }
@@ -52,10 +53,15 @@ struct Relay {
     dest: Option<PathBuf>,
     address: String,
     code: String,
-    peers: Vec<SocketAddrV4>,
+    service: nearby::Service,
+    radar: nearby::Snapshot,
+    sharing: bool,
+    paused: bool,
+    device_name: String,
+    selected: Option<lan::Device>,
     ips: Vec<Ipv4Addr>,
     ip: Ipv4Addr,
-    discoverable: bool,
+    announce_invite: bool,
     allow_resume: bool,
     keep_progress: bool,
     history: VecDeque<Receipt>,
@@ -65,30 +71,75 @@ struct Relay {
 impl Relay {
     fn new(cc: &eframe::CreationContext<'_>, shell: p::Shell) -> Self {
         let ips = lan::adapter_ips();
+        let mut failure = None;
+        let mut service = nearby::Service::open(&cc.egui_ctx, &shell.dir);
+        let restored = service.restore(&shell.dir).unwrap_or_else(|e| {
+            service.restart(None);
+            failure = Some(format!("Nearby sharing is paused. {e:#}"));
+            None
+        });
         let mut app = Self {
             shell,
             page: 0,
             files: Arc::default(),
             queue_size: 0,
             job: None,
-            dest: None,
+            dest: restored.as_ref().map(|prefs| prefs.folder.clone()),
             address: String::new(),
             code: String::new(),
-            peers: Vec::new(),
+            service,
+            radar: nearby::Snapshot::default(),
+            sharing: restored.is_some(),
+            paused: failure.is_some(),
+            device_name: restored
+                .map(|prefs| prefs.name)
+                .unwrap_or_else(nearby::default_name),
+            selected: None,
             ip: ips[0],
             ips,
-            discoverable: false,
+            announce_invite: false,
             allow_resume: true,
             keep_progress: false,
             history: VecDeque::new(),
             send_confirm: false,
-            failure: None,
+            failure,
         };
         app.add(
             &cc.egui_ctx,
             std::env::args_os().skip(1).map(PathBuf::from).collect(),
         );
         app
+    }
+    fn enable_sharing(&mut self) -> Result<()> {
+        ensure!(
+            self.service.primary(),
+            "Use the first Relay window for nearby sharing."
+        );
+        let prefs = nearby::Sharing {
+            name: self.device_name.trim().to_owned(),
+            folder: self
+                .dest
+                .clone()
+                .context("Choose a receive folder first.")?,
+        };
+        let identity = tls::Identity::create(self.keep_progress)?;
+        prefs.save(&self.shell.dir)?;
+        self.device_name = prefs.name.clone();
+        self.service.restart(Some((prefs.name, Arc::new(identity))));
+        self.radar = nearby::Snapshot::default();
+        self.sharing = true;
+        self.paused = false;
+        self.failure = None;
+        Ok(())
+    }
+    fn hide(&mut self) {
+        self.service.restart(None);
+        self.radar = nearby::Snapshot::default();
+        self.sharing = false;
+        self.failure = nearby::Sharing::forget(&self.shell.dir)
+            .err()
+            .map(|e| format!("Hidden now, but could not clear the saved sharing preference: {e}"));
+        self.paused = self.failure.is_some();
     }
     fn run(
         &mut self,
@@ -100,6 +151,7 @@ impl Relay {
             return;
         }
         self.failure = None;
+        self.service.set_busy(true);
         let control = Arc::new(Control::default());
         let updates = p::Latest::new(ctx);
         let shared = control.clone();
@@ -118,7 +170,7 @@ impl Relay {
                         format!("{e:#}")
                     };
                     if shared.resumable.load(Ordering::Relaxed) {
-                        error.push_str(" To resume saved blocks, use the same files and destination with resume enabled, a new invitation and fresh approval.");
+                        error.push_str(" To resume, retry with the same files and destination, resume enabled and fresh approval.");
                     }
                     Update::Error(error)
                 }
@@ -151,25 +203,46 @@ impl Relay {
         });
     }
     fn events(&mut self, ctx: &Context) {
+        if let Some(snapshot) = self.service.snapshots.take() {
+            self.radar = snapshot;
+        }
+        if let Some(incoming) = self.service.incoming.take() {
+            if self.sharing
+                && !self.send_confirm
+                && self.job.is_none()
+                && let Some(dest) = self.dest.clone()
+            {
+                self.run(ctx, "Connecting to a nearby sender", move |link| {
+                    transfer::receive_nearby(&link, incoming, &dest).map(Update::Done)
+                });
+            } else {
+                self.service
+                    .set_busy(self.job.is_some() || self.send_confirm);
+            }
+        }
         if let Some(job) = &mut self.job
             && let Some(update) = job.updates.take()
         {
             if let Update::Status(stage) = update {
+                if matches!(
+                    stage,
+                    Stage::Comparing { sending: false, .. } | Stage::Approval { .. }
+                ) {
+                    ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(
+                        UserAttentionType::Informational,
+                    ));
+                }
                 job.stage = stage;
             } else {
                 self.job = None;
+                ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(
+                    UserAttentionType::Reset,
+                ));
+                self.service.set_busy(self.send_confirm);
                 match update {
                     Update::Files(files, total) => {
                         self.queue_size = total;
                         Arc::make_mut(&mut self.files).extend(files);
-                    }
-                    Update::Peers(peers) => {
-                        if peers.is_empty() {
-                            self.shell.notice(
-                                "No invitations announced. Enter the receiver address manually.",
-                            );
-                        }
-                        self.peers = peers;
                     }
                     Update::Done(receipt) => {
                         if receipt.saved.is_none() {
@@ -177,14 +250,18 @@ impl Relay {
                             self.queue_size = 0;
                             self.code.clear();
                             self.address.clear();
-                            self.peers.clear();
                         }
                         self.page = 2;
                         self.history.push_front(receipt);
                         self.history.truncate(30);
                         self.shell.notice("Transfer verified.");
                     }
-                    Update::Error(error) => self.failure = Some(error),
+                    Update::Error(error) => {
+                        self.failure = Some(error);
+                        self.send_confirm = false;
+                        self.selected = None;
+                        self.service.set_busy(false);
+                    }
                     Update::Status(_) => unreachable!(),
                 }
             }
@@ -193,38 +270,111 @@ impl Relay {
             self.add(ctx, p::dropped(ctx));
         }
     }
+    fn review(&mut self, device: Option<lan::Device>) {
+        if let Some(device) = &device {
+            self.address = device.addr.to_string();
+            self.code.clear();
+        }
+        self.service.set_busy(true);
+        self.selected = device;
+        self.send_confirm = true;
+    }
     fn send_modal(&mut self, ctx: &Context) {
         let t = self.shell.t;
-        self.send_confirm = !p::dialog(ctx, t, "Send this offer?", |ui| {
+        let direct = self.selected.as_ref().is_some_and(|d| d.pin.is_some());
+        let title = if direct {
+            "Share with a nearby PC"
+        } else {
+            "Review invitation"
+        };
+        let close = p::dialog(ctx, t, title, |ui| {
+            let available = self.selected.as_ref().is_none_or(|device| {
+                self.radar
+                    .roster
+                    .available(device, std::time::Instant::now())
+            });
+            if let Some(device) = &self.selected {
+                radar::device_header(ui, t, device);
+                if !available {
+                    ui.colored_label(t.warning, "This device is busy, has changed or is no longer nearby. Select it again when available.");
+                }
+            } else {
+                ui.add(
+                    TextEdit::singleline(&mut self.address)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Receiver IPv4 address:port")
+                        .char_limit(32),
+                );
+            }
+            if direct {
+                ui.label("Check the matching code on both screens before sharing the file list. A device name alone does not verify a PC.");
+            } else {
+                ui.label(
+                    "Use the code from Receive. Relay checks it before sharing names and sizes.",
+                );
+                ui.add(
+                    TextEdit::singleline(&mut self.code)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Invitation code")
+                        .char_limit(32),
+                );
+            }
+            if self.files.is_empty() {
+                ui.label("Choose what to send to this PC.");
+                ui.horizontal(|ui| {
+                    if p::primary(ui, t, "Add files").clicked()
+                        && let Some(paths) = rfd::FileDialog::new().pick_files()
+                    {
+                        self.add(ctx, paths);
+                    }
+                    if ui.button("Add folder").clicked()
+                        && let Some(path) = rfd::FileDialog::new().pick_folder()
+                    {
+                        self.add(ctx, vec![path]);
+                    }
+                });
+                return ui.button("Cancel").clicked();
+            }
             ui.label(format!(
-                "{} files   /   {}   /   {}",
+                "{} files   /   {}",
                 self.files.len(),
                 p::bytes(self.queue_size),
-                self.address
             ));
-            ui.label("The receiver will see the file names and sizes after the invitation code is checked. Compare the next code on both screens before accepting.");
-            if self.allow_resume {
-                ui.label(p::small(t, "After approval, a receiver with resume enabled can keep interrupted data and reuse verified blocks."));
-            }
-            ScrollArea::vertical().max_height(200.).show_rows(
-                ui,
-                22.,
-                self.files.len(),
-                |ui, range| {
-                    for i in range {
-                        ui.add(Label::new(p::small(t, self.files[i].item.name())).truncate());
-                    }
-                },
+            views::offer_list(ui, t, self.files.len(), 3., |i| &self.files[i].item);
+            ui.checkbox(
+                &mut self.allow_resume,
+                "Allow the receiver to keep and resume interrupted data",
             );
+            let key = tls::normalize(&self.code);
+            let ready = available
+                && (direct
+                    || lan::endpoint(&self.address).is_ok()
+                        && key.len() == 16
+                        && key.bytes().all(|b| b.is_ascii_hexdigit()));
             ui.horizontal(|ui| {
-                if p::primary(ui, t, "Send offer").clicked() {
+                let action = if direct { "Connect" } else { "Send offer" };
+                if ui
+                    .add_enabled_ui(ready, |ui| p::primary(ui, t, action))
+                    .inner
+                    .clicked()
+                {
                     match lan::endpoint(&self.address) {
                         Ok(addr) => {
                             let files = self.files.clone();
                             let code = std::mem::take(&mut self.code);
                             let resume = self.allow_resume;
+                            let device = self.selected.take().filter(|d| d.pin.is_some());
+                            let name = if self.sharing {
+                                self.device_name.clone()
+                            } else {
+                                "Windows PC".into()
+                            };
                             self.run(ctx, "Connecting to receiver", move |link| {
-                                transfer::send(&link, addr, &code, &files, resume).map(Update::Done)
+                                let target = match &device {
+                                    Some(device) => transfer::Target::Nearby(device, &name),
+                                    None => transfer::Target::Invitation(addr, &code),
+                                };
+                                transfer::send(&link, target, &files, resume).map(Update::Done)
                             });
                         }
                         Err(e) => self.failure = Some(e.to_string()),
@@ -235,6 +385,11 @@ impl Relay {
             })
             .inner
         });
+        if close {
+            self.selected = None;
+            self.send_confirm = false;
+            self.service.set_busy(self.job.is_some());
+        }
     }
 }
 impl eframe::App for Relay {
@@ -292,7 +447,7 @@ impl eframe::App for Relay {
                 _ => self.help(ui),
             }
         });
-        if self.send_confirm {
+        if self.send_confirm && self.job.is_none() {
             self.send_modal(ctx);
         }
         self.shell.finish(ctx);

@@ -209,5 +209,19 @@ jobs:
           Prefer a portable copy? Extract the [x64 ZIP]($base-x64.zip) or [ARM64 ZIP]($base-arm64.zip) and run **$APP.exe**. Standalone executables and SHA-256 checksums are also attached."
             gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "$APP $TAG" --generate-notes --notes "$notes"
           fi
-          gh release upload "$TAG" "${assets[@]}" --clobber
+          for file in "${assets[@]}"; do
+            remote=$(gh release view "$TAG" --json assets --jq ".assets[] | select(.name == \"$file\") | .digest")
+            if [[ -z "$remote" ]]; then
+              gh release upload "$TAG" "$file"
+            else
+              test "$remote" = "sha256:$(sha256sum "$file" | cut -d' ' -f1)"
+            fi
+          done
+          gh release view "$TAG" --json assets --jq '.assets[] | [.name, .digest] | @tsv' > verified.tsv
+          test "$(wc -l < verified.tsv)" -eq "${#assets[@]}"
+          for file in "${assets[@]}"; do
+            digest=$(sha256sum "$file" | cut -d' ' -f1)
+            grep -Fxq "$file"$'\t'"sha256:$digest" verified.tsv
+          done
+          test "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" = "$GITHUB_SHA"
           gh release edit "$TAG" --draft=false --latest
