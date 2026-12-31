@@ -1,6 +1,8 @@
 use crate::{
     batch::{self, Item, Source, Staging},
-    lan, resume, tls,
+    lan,
+    nearby::Incoming,
+    resume, tls,
 };
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
@@ -21,6 +23,7 @@ const TIME_TO_DECIDE: Duration = Duration::from_secs(120);
 const RECEIPT_WAIT: Duration = Duration::from_secs(3);
 const READY: u8 = 1;
 const VERIFIED: u8 = 2;
+const COMPARE: u8 = 3;
 const REJECTED: u8 = 0;
 const CHUNK: usize = 256 << 10;
 const WINDOW: usize = 16 * CHUNK;
@@ -66,14 +69,38 @@ impl Control {
         self.answer.lock().unwrap().get_or_insert(accept);
         self.decision.notify_one();
     }
-    fn approved(&self) -> Result<bool> {
-        let answer = self.answer.lock().unwrap();
-        let (answer, _) = self
-            .decision
-            .wait_timeout_while(answer, TIME_TO_DECIDE, |answer| answer.is_none())
-            .unwrap();
-        self.check()?;
-        Ok(answer.unwrap_or(false))
+    fn approved(&self, expires: Instant) -> Result<bool> {
+        loop {
+            let remaining = expires.saturating_duration_since(Instant::now());
+            let (answer, _) = self
+                .decision
+                .wait_timeout_while(
+                    self.answer.lock().unwrap(),
+                    remaining.min(Duration::from_millis(250)),
+                    |answer| answer.is_none(),
+                )
+                .unwrap();
+            self.check()?;
+            if Instant::now() >= expires {
+                return Ok(false);
+            }
+            if let Some(value) = *answer {
+                return Ok(value);
+            }
+            drop(answer);
+            // During a decision the peer is waiting, not sending. Detect a
+            // cancelled request without consuming TLS bytes or blocking the UI.
+            if let Some(socket) = self.socket.lock().unwrap().as_ref() {
+                socket.set_nonblocking(true)?;
+                let result = socket.peek(&mut [0]);
+                socket.set_nonblocking(false)?;
+                match result {
+                    Ok(0) => bail!("The other PC cancelled the request."),
+                    Err(e) if e.kind() != io::ErrorKind::WouldBlock => return Err(e.into()),
+                    _ => {}
+                }
+            }
+        }
     }
 }
 struct Watch<'a>(&'a Control);
@@ -94,16 +121,25 @@ pub enum Stage {
         nearby: bool,
         expires: Instant,
     },
+    Comparing {
+        peer: SocketAddr,
+        name: String,
+        compare: String,
+        sending: bool,
+        expires: Instant,
+    },
     Waiting {
         compare: String,
         resumable: bool,
     },
     Approval {
         peer: SocketAddr,
+        name: Option<String>,
         items: Arc<Vec<Item>>,
         total: u64,
         compare: String,
         resumable: bool,
+        expires: Instant,
     },
     Progress {
         file: String,
@@ -293,22 +329,66 @@ where
     }
 }
 
+pub enum Target<'a> {
+    Invitation(SocketAddrV4, &'a str),
+    Nearby(&'a lan::Device, &'a str),
+}
+
 pub fn send(
     link: &Link<'_>,
-    target: SocketAddrV4,
-    code: &str,
+    target: Target<'_>,
     files: &[Source],
     allow_resume: bool,
 ) -> Result<Receipt> {
-    ensure!(lan::local(*target.ip()), "Choose a local address.");
+    let (addr, check) = match target {
+        Target::Invitation(addr, code) => (addr, tls::Check::Invitation(code)),
+        Target::Nearby(device, sender) => {
+            ensure!(!device.busy, "The selected PC is busy.");
+            ensure!(lan::valid_name(sender), "Invalid sender name.");
+            (
+                device.addr,
+                tls::Check::Nearby(
+                    device
+                        .pin
+                        .as_ref()
+                        .context("Use the invitation code for this device.")?,
+                ),
+            )
+        }
+    };
+    ensure!(lan::local(*addr.ip()), "Choose a local address.");
     let (total, manifest) = batch::validate(files.iter().map(|file| &file.item))?;
     link.control.check()?;
-    let peer = SocketAddr::V4(target);
+    let peer = SocketAddr::V4(addr);
     let socket = TcpStream::connect_timeout(&peer, Duration::from_secs(8))
         .context("Cannot reach the receiver. Check its address, invitation and network.")?;
     let _guard = link.control.watch(&socket)?;
-    let (mut stream, compare) = tls::connect(socket, code, allow_resume)?;
+    let (mut stream, compare) = tls::connect(socket, check, allow_resume)?;
     let resumable = stream.conn.alpn_protocol() == Some(tls::RESUME);
+    if let Target::Nearby(device, sender) = target {
+        tls::write_frame(&mut stream, sender.as_bytes())?;
+        let mut status = [0];
+        stream.read_exact(&mut status)?;
+        ensure!(
+            status == [COMPARE],
+            "The receiver is not ready for comparison."
+        );
+        // A broadcast pin binds this connection to the selection, not to a person.
+        // Authenticate the live channel on both screens before disclosing the manifest.
+        let expires = Instant::now() + TIME_TO_DECIDE;
+        (link.update)(Stage::Comparing {
+            peer,
+            name: device.name.clone(),
+            compare: compare.clone(),
+            sending: true,
+            expires,
+        });
+        ensure!(
+            link.control.approved(expires)?,
+            "Comparison cancelled or expired. No file names were sent."
+        );
+    }
+    link.control.check()?;
     tls::write_frame(&mut stream, &manifest)?;
     drop(manifest);
     (link.update)(Stage::Waiting { compare, resumable });
@@ -406,24 +486,67 @@ pub fn receive(
 ) -> Result<Receipt> {
     batch::space(dest, 0)?;
     let identity = tls::Identity::create(allow_resume)?;
-    let (socket, peer) = accept(link, ip, announce, &identity.code)?;
+    let (socket, _) = accept(link, ip, announce, &identity.code)?;
+    receive_offer(link, socket, &identity, dest, false)
+}
+
+pub fn receive_nearby(link: &Link<'_>, incoming: Incoming, dest: &Path) -> Result<Receipt> {
+    receive_offer(link, incoming.stream, &incoming.identity, dest, true)
+}
+
+fn receive_offer(
+    link: &Link<'_>,
+    socket: TcpStream,
+    identity: &tls::Identity,
+    dest: &Path,
+    nearby: bool,
+) -> Result<Receipt> {
+    let peer = socket.peer_addr()?;
     let _guard = link.control.watch(&socket)?;
     (link.update)(Stage::Working("Checking the encrypted connection".into()));
-    let (mut stream, compare) = identity.accept(socket)?;
+    if nearby {
+        socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+    }
+    let (mut stream, compare) = identity.accept(socket, nearby)?;
     let resumable = stream.conn.alpn_protocol() == Some(tls::RESUME);
+    let sender = if nearby {
+        let name = String::from_utf8(tls::read_frame(&mut stream, lan::MAX_NAME)?)?;
+        ensure!(lan::valid_name(&name), "Invalid sender name.");
+        stream.write_all(&[COMPARE])?;
+        stream.flush()?;
+        let expires = Instant::now() + TIME_TO_DECIDE;
+        (link.update)(Stage::Comparing {
+            peer,
+            name: name.clone(),
+            compare: compare.clone(),
+            sending: false,
+            expires,
+        });
+        stream.sock.set_read_timeout(Some(TIME_TO_DECIDE))?;
+        Some((name, expires))
+    } else {
+        None
+    };
     let bytes = tls::read_frame(&mut stream, batch::MAX_MANIFEST)?;
+    if let Some((_, expires)) = &sender {
+        ensure!(Instant::now() < *expires, "Comparison expired.");
+    }
+    stream.sock.set_read_timeout(Some(IO_WAIT))?;
     let items: Vec<Item> = serde_json::from_slice(&bytes)?;
     let (total, _) = batch::validate(&items)?;
     batch::space(dest, total)?;
     let items = Arc::new(items);
+    let expires = Instant::now() + TIME_TO_DECIDE;
     (link.update)(Stage::Approval {
         peer,
+        name: sender.map(|(name, _)| name),
         items: items.clone(),
         total,
         compare,
         resumable,
+        expires,
     });
-    if !link.control.approved()? {
+    if !link.control.approved(expires)? {
         stream.write_all(&[REJECTED])?;
         stream.flush()?;
         bail!("Offer declined or expired. Nothing was saved.");
@@ -600,8 +723,7 @@ mod tests {
                             }
                         },
                     },
-                    addr,
-                    &code,
+                    Target::Invitation(addr, &code),
                     files,
                     sender_resume,
                 )
@@ -657,6 +779,117 @@ mod tests {
             .unwrap()
             .0
     }
+    #[test]
+    fn nearby_listener_reuses_its_address_but_never_an_approval() {
+        let source = batch::fixture();
+        let dest = batch::fixture();
+        fs::write(source.path().join("plans.txt"), b"review").unwrap();
+        let files = offer(source.path());
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let SocketAddr::V4(addr) = listener.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let identity = Arc::new(tls::Identity::create(true).unwrap());
+        let pin = identity.pin();
+        for (bad_pin, confirm, accept) in [
+            (true, true, true),
+            (false, false, true),
+            (false, true, false),
+            (false, true, true),
+            (false, true, false),
+        ] {
+            let before = children(dest.path());
+            let (tx, rx) = mpsc::sync_channel(1);
+            let device = lan::Device {
+                addr,
+                name: "Office".into(),
+                pin: Some(if bad_pin { [0; 32] } else { pin }),
+                busy: false,
+            };
+            let compared = AtomicBool::new(false);
+            let reviewed = AtomicBool::new(false);
+            let (sent, received) = thread::scope(|scope| {
+                let client = scope.spawn(|| {
+                    let sender = Control::default();
+                    let update = |stage| match stage {
+                        Stage::Comparing {
+                            sending: true,
+                            name,
+                            compare,
+                            ..
+                        } => {
+                            assert_eq!(name, "Office");
+                            tx.send(compare).unwrap();
+                            sender.decide(confirm);
+                        }
+                        Stage::Waiting { .. } => assert!(confirm && !bad_pin),
+                        Stage::Progress { .. } => assert!(confirm && accept && !bad_pin),
+                        _ => {}
+                    };
+                    send(
+                        &Link {
+                            control: &sender,
+                            update: &update,
+                        },
+                        Target::Nearby(&device, "Laptop"),
+                        &files,
+                        true,
+                    )
+                });
+                let receiver = Control::default();
+                let update = |stage| match stage {
+                    Stage::Comparing {
+                        sending: false,
+                        name,
+                        compare,
+                        ..
+                    } => {
+                        assert_eq!(name, "Laptop");
+                        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), compare);
+                        compared.store(true, Ordering::Relaxed);
+                    }
+                    Stage::Approval {
+                        items,
+                        total,
+                        resumable,
+                        ..
+                    } => {
+                        assert!(confirm && !bad_pin && resumable);
+                        assert_eq!(items[0].name(), "plans.txt");
+                        assert_eq!(total, 6);
+                        assert_eq!(before, children(dest.path()));
+                        reviewed.store(true, Ordering::Relaxed);
+                        receiver.decide(accept);
+                    }
+                    _ => {}
+                };
+                let incoming = Incoming {
+                    stream: listener.accept().unwrap().0,
+                    identity: identity.clone(),
+                };
+                let result = receive_nearby(
+                    &Link {
+                        control: &receiver,
+                        update: &update,
+                    },
+                    incoming,
+                    dest.path(),
+                );
+                (client.join().unwrap(), result)
+            });
+            assert_eq!(compared.load(Ordering::Relaxed), !bad_pin);
+            assert_eq!(reviewed.load(Ordering::Relaxed), !bad_pin && confirm);
+            if !bad_pin && confirm && accept {
+                assert_eq!(sent.unwrap().total, 6);
+                let folder = received.unwrap().saved.unwrap();
+                assert_eq!(fs::read(folder.join("plans.txt")).unwrap(), b"review");
+            } else {
+                assert!(sent.is_err() && received.is_err());
+                assert_eq!(before, children(dest.path()));
+            }
+        }
+    }
+
     fn interrupt(dest: &Path, files: &[Source]) -> Resumed {
         let bytes = files[0].item.bytes + WINDOW as u64;
         let (sent, received) = exchange(Scenario::Disconnect(bytes), dest, files, true, true);
@@ -748,7 +981,8 @@ mod tests {
                 let sender = Control::default();
                 let socket = TcpStream::connect_timeout(&addr.into(), IO_WAIT).unwrap();
                 let _guard = sender.watch(&socket).unwrap();
-                let (mut stream, compare) = tls::connect(socket, &code, true).unwrap();
+                let (mut stream, compare) =
+                    tls::connect(socket, tls::Check::Invitation(&code), true).unwrap();
                 let (_, manifest) = batch::validate([&files[0].item]).unwrap();
                 tls::write_frame(&mut stream, &manifest).unwrap();
                 codes.send(compare).unwrap();
@@ -795,16 +1029,40 @@ mod tests {
         assert_eq!(fs::read(conflict).unwrap(), b"unrelated");
     }
     #[test]
-    fn a_decline_is_final_and_cancellation_unblocks_approval() {
+    fn a_disconnected_peer_releases_the_pending_prompt() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let control = Arc::new(Control::default());
+        let _guard = control.watch(&server).unwrap();
+        let worker = control.clone();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let expires = Instant::now() + TIME_TO_DECIDE;
+        let pending = thread::spawn(move || tx.send(worker.approved(expires)).unwrap());
+        drop(client);
+        let outcome = rx.recv_timeout(Duration::from_secs(4));
+        control.stop();
+        pending.join().unwrap();
+        assert!(outcome.unwrap().is_err());
+    }
+
+    #[test]
+    fn expired_or_declined_offers_cannot_be_approved_and_cancel_unblocks_the_wait() {
+        let expired = Control::default();
+        let deadline = Instant::now();
+        expired.decide(true);
+        assert!(!expired.approved(deadline).unwrap());
+
+        let expires = Instant::now() + TIME_TO_DECIDE;
         let declined = Control::default();
         declined.decide(false);
         declined.decide(true);
-        assert!(!declined.approved().unwrap());
+        assert!(!declined.approved(expires).unwrap());
 
         let pending = Arc::new(Control::default());
         let worker = pending.clone();
         let (tx, rx) = mpsc::sync_channel(1);
-        let waiting = thread::spawn(move || tx.send(worker.approved()).unwrap());
+        let waiting = thread::spawn(move || tx.send(worker.approved(expires)).unwrap());
         pending.stop();
         assert!(rx.recv_timeout(Duration::from_secs(3)).unwrap().is_err());
         waiting.join().unwrap();
