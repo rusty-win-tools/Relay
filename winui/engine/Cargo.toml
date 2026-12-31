@@ -1,0 +1,22 @@
+[package]
+name = "rusty-relay-engine"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Compile the classic protocol as a library, without the GUI or its network tests.
+[lib]
+path = "src/protocol.rs"
+test = false
+doctest = false
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs", "prefer-post-quantum"] }
+sha2 = "0.10"
+if-addrs = "0.14"
+tempfile = "3"
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
