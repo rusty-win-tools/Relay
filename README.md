@@ -188,8 +188,7 @@ For a self-contained build, run `.\release.ps1` from the repository root.
 It checks the Rust engine, publishes the WinUI project and verifies the ZIP
 under `dist`. The root Cargo project also contains the classic interface.
 GitHub Actions builds x64 and ARM64, checks the installers against the ZIPs,
-and publishes both formats and checksums only for the current approved PR
-merge on `main`.
+and publishes both formats and checksums only for the PR merge at the tip of `main`.
 
 ## Build from source
 
@@ -206,7 +205,7 @@ tests and Clippy, and verify `dist\Relay-windows-<arch>.zip`. To cross-build,
 install the matching Rust target and MSVC libraries and use `-Architecture arm64`
 or `-Architecture x64`. Cross-builds compile tests without executing them.
 The GitHub Actions workflow targets both native architectures. Its release
-job requires an approved pull request merged at the tip of `main` and passing checks.
+job requires a pull request merged at the tip of `main` and passing checks.
 [Microsoft Store packaging and submission](https://github.com/rusty-win-tools/Relay/blob/main/store/README.md)
 are paused.
 
