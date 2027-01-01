@@ -5,12 +5,12 @@
   <a href="https://github.com/rusty-win-tools/Relay/actions/workflows/security.yml"><img src="https://github.com/rusty-win-tools/Relay/actions/workflows/security.yml/badge.svg?branch=main" alt="Repository security"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
 </p>
-<p align="center">Send files straight from one Windows PC to another. Both people see the offer before the files move.</p>
-<p align="center"><a href="#windows-downloads">Install</a> &middot; <a href="#send-your-first-folder">Send your first folder</a> &middot; <a href="#resume-after-a-disconnect">Resume after a disconnect</a> &middot; <a href="#connections-and-privacy">Privacy</a> &middot; <a href="#build-from-source">Build</a> &middot; <a href="https://github.com/rusty-win-tools/Relay/blob/main/docs/images/icon.ico?raw=true">Windows icon</a></p>
+<p align="center">Share files, folders and text directly with another PC, phone or browser.</p>
+<p align="center"><a href="#windows-downloads">Install</a> &middot; <a href="#phone-or-browser">Phone or browser</a> &middot; <a href="#send-your-first-folder">Send your first folder</a> &middot; <a href="#resume-after-a-disconnect">Resume after a disconnect</a> &middot; <a href="#connections-and-privacy">Privacy</a> &middot; <a href="#build-from-source">Build</a> &middot; <a href="https://github.com/rusty-win-tools/Relay/blob/main/docs/images/icon.ico?raw=true">Windows icon</a></p>
 
-Relay is a native Rust file transfer app for Windows 10 and 11. Both computers
-need a local IPv4 connection. The files go directly between them, without an
-account, cloud storage or an always-running service.
+Relay runs on Windows 10 and 11. Use Relay on both PCs or open a one-use
+invitation in a modern browser on the same private IPv4 network. Files go
+directly between the devices, without an account, cloud storage or a service.
 
 ## Windows downloads
 
@@ -29,9 +29,67 @@ Both formats contain the WinUI 3 app, its local Rust engine, .NET and the Window
 `Get-FileHash .\Relay-windows-x64.msi -Algorithm SHA256`, replacing the filename with your MSI or ZIP.
 Compare the hash with the entry in [SHA256SUMS.txt](https://github.com/rusty-win-tools/Relay/releases/latest/download/SHA256SUMS.txt) from the same release.
 
-Run Relay on **both PCs**. The sender and receiver can use different architectures.
+## Phone or browser
+
+1. Connect both devices to the same trusted Wi-Fi or LAN. On Windows, open
+   **Phone or browser** and select the PC's address on that network. Use
+   `127.0.0.1` only to try the link in a browser on the same PC.
+2. To **send**, add or drop files or a folder on **Phone or browser**.
+   **Review queue** shows the full list, shared with the **Send** page.
+   Choose **Send queue**, or paste a note and choose **Send text** to send
+   just that note. To **receive**, choose a private local folder and select
+   **Receive files**. Confirm to show a QR code in **Activity**.
+3. Scan the code on an iPhone, iPad or Android phone, or privately share the
+   full link with a browser on a Mac, Linux or Windows PC. No additional
+   app is needed. The invitation expires after five minutes or one pairing.
+4. Relay generates a **temporary HTTPS certificate** for this invitation.
+   If the browser warns about it, compare its entire SHA-256 fingerprint
+   with **Activity > Verify the temporary certificate**. If you can't verify
+   it or it differs, stop. Don't install a certificate or change trust settings.
+5. Choose **Connect**. Compare the new code directly on both screens. On a
+   match, share the file list, review the names and sizes and accept the
+   transfer. Each review lasts two minutes. Keep both screens open. Cancel
+   on either device to stop.
+6. In the browser, tap a verified file to save it before closing the tab.
+   **Save all as ZIP** keeps folder paths. **Share files** uses the device's
+   share sheet where supported; on Apple devices you can choose AirDrop there
+   if available. If the browser doesn't offer sharing, save the file and
+   use **Share** in Files or Photos. To send an item received via AirDrop
+   to Windows, choose it in the browser's **Files or photos** picker.
+   **The Windows PC is not a native AirDrop destination.**
+   Files received on the PC appear together in a new `Relay-...` folder.
+
+The browser needs JavaScript, TLS 1.3 and Web Crypto. Browser downloads use
+temporary browser storage, so PC-to-browser offers are limited to **512 MiB**.
+Split larger offers or use Relay on both PCs. Browser uploads read files in
+blocks. The browser can send multiple files, a folder where supported, or
+text as `Shared text.txt`. Browser transfers do not resume. A receipt confirms
+delivery to the browser, not that someone saved a copy on their device.
+
+Only the selected adapter listens, and only while a session is open. No
+discovery broadcast is made. The QR and private link contain a one-use
+secret. Keep them private. The page clears the URL fragment and exchanges
+the secret for an in-memory session tied to the connecting address. A new
+invitation uses new keys. Each 1 MiB block is checked with SHA-256; an
+incomplete upload is discarded. If the final receipt is lost, check the
+destination before retrying.
+
+If a phone can't open the link, check that you chose the PC's Wi-Fi address
+and that both devices are on the same private subnet. Guest Wi-Fi or client
+isolation can block direct connections. Use a trusted network that permits
+device-to-device traffic and start a new invitation after changing networks.
 
 ## Send your first folder
+
+For PC-to-PC transfers, run Relay on **both PCs**. They can use different
+architectures. In the Windows downloads, choose a folder and an address under
+**Receive > List addresses**, then **Share nearby**. On the sending PC, use
+**Send > Listen for Relay**, select the PC and choose **Connect to selected**.
+Compare the codes before sharing the file list or accepting it in **Activity**.
+Each invitation handles one transfer. **Remember folder & display name** saves only
+those choices and never starts a listener.
+
+The classic interface also supports persistent discovery:
 
 1. **On the receiving PC**, open **Receive**, check your device name, choose a
    destination and select **Share and receive**. Relay remembers this choice.
@@ -95,7 +153,15 @@ to a new folder, never over the old one.
 
 ## Connections and privacy
 
-Relay starts **hidden**. The radar listens for Relay announcements on UDP
+Optional app update checks contact GitHub separately from transfers. The
+Windows downloads start hidden. **Listen for Relay** listens for up to one
+minute on UDP 45439. **Share nearby** announces on the selected adapter for
+one connection or five minutes. **Remember folder & display name** stores
+those two values in `%LOCALAPPDATA%\Rusty\Relay.WinUI\receiver.json`;
+it never starts a listener. Browser sharing uses the separate one-use
+invitation described above and never advertises on the radar.
+
+In the classic interface, the radar listens for Relay announcements on UDP
 45439, not for arbitrary devices. It does not scan hosts. Enabling **Share
 and receive** opens a temporary TCP port on each eligible private or
 link-local IPv4 adapter, including eligible virtual adapters. Relay refreshes
@@ -105,7 +171,7 @@ networks. Nearby PCs can also see your local address. No private key,
 invitation code, destination or file list is broadcast. A hidden sender uses
 the generic name `Windows PC` when connecting.
 
-The name and receive folder are stored in `%LOCALAPPDATA%\Rusty\Relay.WinUI\nearby.json`.
+In that interface the name and receive folder are stored in `%LOCALAPPDATA%\Relay\nearby.json`.
 **Stop sharing** closes nearby listeners and removes that preference.
 Closing the app stops networking; it does not install a service or start
 Relay with Windows. A PC that stops announcing drops off the radar after
@@ -126,7 +192,7 @@ is its shortened SHA-256 fingerprint, which the sender checks before sharing
 the file list over TLS. Optional one-time announcements send only a protocol
 marker and port. Both PCs must still be able to reach one another.
 
-Relay negotiates optional resume support through TLS ALPN. Only after approval
+PC-to-PC Relay negotiates optional resume support through TLS ALPN. Only after approval
 does the sender provide block SHA-256 digests over TLS. The receiver checks
 the relative path, size and block position, rehashes saved bytes and replies
 whether each matching block is available. It never sends local file contents
@@ -157,6 +223,13 @@ resume; Relay won't overwrite it.
 
 Empty folders, alternate streams, links and online-only files are not transferred.
 Resolve conflicting names or unsupported Windows paths before sending.
+
+## App updates
+
+**App updates > Check for updates** compares this copy with the latest stable release on GitHub.
+Turn on **Check automatically** for daily checks while the app is open and an in-app notice for each new version.
+Checks are optional and off by default. They request only this app's public release address, never upload
+your files or install anything. Check preferences and results are saved locally.
 
 ## Worksets and offline guide
 

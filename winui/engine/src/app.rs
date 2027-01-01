@@ -1,3 +1,4 @@
+use crate::web;
 use anyhow::{Context, Result, bail, ensure};
 use rusty_relay_engine::{
     batch::{self, Item, Source},
@@ -46,12 +47,18 @@ enum Purpose {
     Queue,
     Send,
     Receive(PathBuf),
+    Browser {
+        card: Value,
+        folder: Option<PathBuf>,
+        from_queue: bool,
+    },
 }
 
 impl Purpose {
     fn destination(&self) -> Option<&Path> {
         match self {
             Self::Receive(path) => Some(path),
+            Self::Browser { folder, .. } => folder.as_deref(),
             _ => None,
         }
     }
@@ -335,6 +342,17 @@ impl Task {
         state["id"] = json!(self.id);
         state["destination"] = json!(self.purpose.destination());
         state["decided"] = json!(self.decided);
+        if let Purpose::Browser {
+            card, from_queue, ..
+        } = &self.purpose
+        {
+            state["browser"] = json!(true);
+            state["fromQueue"] = json!(from_queue);
+            if matches!(&*stage, Stage::Listening { .. }) {
+                state["kind"] = json!("browser");
+                state["card"] = card.clone();
+            }
+        }
         Ok(state)
     }
 
@@ -436,7 +454,14 @@ impl Engine {
                 json!({"ok":true,"message":format!("Added {count} file(s). Review the queue before sending.")})
             }
             Ok(Outcome::Transferred(receipt)) => {
-                if receipt.saved.is_none() {
+                if matches!(
+                    task.purpose,
+                    Purpose::Send
+                        | Purpose::Browser {
+                            from_queue: true,
+                            ..
+                        }
+                ) {
                     self.files = Arc::default();
                     self.version += 1;
                 }
@@ -478,6 +503,45 @@ impl Engine {
                 json!({"ok":false,"message":message})
             }
         });
+    }
+
+    fn browser(&mut self, r: &Value) -> Result<()> {
+        ensure!(
+            r["confirmed"] == true,
+            "Confirm the browser invitation first."
+        );
+        let ip = text(r, "ip")?.parse()?;
+        let offer = match text(r, "mode")? {
+            "send" => {
+                ensure!(
+                    r["version"] == self.version,
+                    "The queue changed. Review it again."
+                );
+                web::Offer::Send(self.files.clone())
+            }
+            "text" => web::Offer::Text(text(r, "text")?.to_owned()),
+            "receive" => {
+                let folder = PathBuf::from(text(r, "path")?);
+                handoff(&folder)?;
+                web::Offer::Receive(folder)
+            }
+            _ => bail!("Choose what to share."),
+        };
+        offer.validate()?;
+        let folder = match &offer {
+            web::Offer::Receive(path) => Some(path.clone()),
+            _ => None,
+        };
+        let (host, card) = web::Host::open(ip)?;
+        self.start(
+            "Creating a private QR invitation",
+            Purpose::Browser {
+                card,
+                folder,
+                from_queue: matches!(offer, web::Offer::Send(_)),
+            },
+            move |link| host.run(link, offer).map(Outcome::Transferred),
+        )
     }
 
     fn receive(&mut self, r: &Value) -> Result<()> {
@@ -604,6 +668,13 @@ impl Engine {
                 return Ok(json!(resume::folder(path)?));
             }
             "adapters" => return Ok(json!(lan::adapter_ips())),
+            "browser" => self.browser(r)?,
+            "browserAdapters" => {
+                let mut addresses: Vec<_> =
+                    lan::networks()?.into_iter().map(|net| net.ip).collect();
+                addresses.push(Ipv4Addr::LOCALHOST);
+                return Ok(json!(addresses));
+            }
             "listen" => {
                 self.radar = if r["enabled"] == true {
                     Some(Radar::listen()?)

@@ -185,6 +185,21 @@ public sealed partial class MainWindow
         var activity = new ScrollViewer();
         var sending = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch };
         var receiving = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch };
+        var browser = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch };
+        var invitation = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch, Visibility = Visibility.Collapsed };
+        var browserQueue = RelayText("Add files or drop a folder here.");
+        var browserAdd = RustyUi.Toolbar();
+        var browserSend = RustyUi.Toolbar();
+        browserSend.Visibility = Visibility.Collapsed;
+        var browserFolder = RelayText("Choose a private folder on this PC.");
+        var browserHint = RelayNote("");
+        var browserBanner = Banner(browserHint);
+        var browserText = new TextBox
+        {
+            Header = "Text to send", PlaceholderText = "Type or paste here", TextWrapping = TextWrapping.Wrap,
+            AcceptsReturn = true, MinHeight = 96, MaxHeight = 180, MaxLength = 262144
+        };
+        bool sharingText = false;
         var activeHint = RelayNote("");
         var receiveHint = RelayNote("");
         var idleActions = RustyUi.Toolbar(PageButton("Send files", 0), PageButton("Receive files", 1));
@@ -214,9 +229,9 @@ public sealed partial class MainWindow
         void SetActive(bool running)
         {
             active = running;
-            sending.IsEnabled = receiving.IsEnabled = !running;
-            sending.Opacity = receiving.Opacity = running ? 0.65 : 1;
-            activeBanner.Visibility = receiveBanner.Visibility = ShowIf(running);
+            sending.IsEnabled = receiving.IsEnabled = browser.IsEnabled = !running;
+            sending.Opacity = receiving.Opacity = browser.Opacity = running ? 0.65 : 1;
+            activeBanner.Visibility = receiveBanner.Visibility = browserBanner.Visibility = ShowIf(running);
             idleActions.Visibility = ShowIf(!running);
         }
 
@@ -240,9 +255,9 @@ public sealed partial class MainWindow
         CanClosePreviewAsync = async () =>
         {
             if (starting || saving) return false;
-            if (!active && count == 0) return true;
-            return await ConfirmAsync(active ? "Stop this transfer?" : "Discard this queue?",
-                "Closing Relay cancels active requests and clears queued file names and receipts. Files and any retained resume data stay on disk.", "Close Relay");
+            if (!active && count == 0 && string.IsNullOrWhiteSpace(browserText.Text)) return true;
+            return await ConfirmAsync(active ? "Stop this transfer?" : "Discard unsent items?",
+                "Closing Relay cancels active requests and clears queued file names, unsent text and receipts. Files and any retained resume data stay on disk.", "Close Relay");
         };
 
         void DisplayReceiver(JsonElement data)
@@ -271,7 +286,7 @@ public sealed partial class MainWindow
         Task UseFolder(string location)
         {
             if (active || starting) throw new InvalidOperationException("Finish the current operation first.");
-            destination.Text = folder = location;
+            browserFolder.Text = destination.Text = folder = location;
             keep.IsChecked = false;
             adapter.SelectedIndex = -1;
             return Task.CompletedTask;
@@ -286,6 +301,11 @@ public sealed partial class MainWindow
             dropHint.Visibility = ShowIf(count == 0);
             queueActions.Visibility = ShowIf(count > 0);
             summary.Text = count == 0 ? "Files to offer" : $"{count:N0} {(count == 1 ? "file" : "files")}   ·   {Size(Number(saved, "total"))}";
+            browserAdd.Visibility = ShowIf(count == 0);
+            browserSend.Visibility = ShowIf(count > 0);
+            browserQueue.Text = count == 0 ? "Add files or drop a folder here."
+                : summary.Text + "\n" + string.Join("\n", saved.GetProperty("items").EnumerateArray()
+                    .Take(3).Select(item => Label(item, "name"))) + (count > 3 ? $"\n+ {count - 3:N0} more" : "");
         }
 
         static Grid TransferLine(string first, string second, string third, bool muted = false) => RustyUi.Cells(
@@ -357,8 +377,8 @@ public sealed partial class MainWindow
                 throw new InvalidOperationException("Review the complete incoming offer first.");
             if (accept && !await ConfirmAsync("Do both screens show the same code?",
                 $"Confirm {comparison} directly with the other person.\n" +
-                (offer ? $"{summary.Text}\nOnly names and sizes are sent until they accept." : $"{details.Text}\nOnly accept files you expected from this sender.") +
-                "\nThis includes every file, even those hidden by a filter.",
+                (offer ? $"{(sharingText ? "Your text as Shared text.txt" : summary.Text)}\nOnly names and sizes are sent until they accept." : $"{details.Text}\nOnly accept files you expected from this sender.") +
+                (sharingText ? "" : "\nThis includes every file, even those hidden by a filter."),
                 offer ? "Codes match — send offer" : "Codes match — receive files")) return;
             await CallAsync(new { op = "decide", id, compare = comparison, accept });
         }
@@ -413,9 +433,13 @@ public sealed partial class MainWindow
                 current = id;
                 kind = phase;
                 compare.Text = countdown.Text = "";
+                invitation.Visibility = Visibility.Collapsed;
+                invitation.Content = null;
+                sharingText = task.TryGetProperty("fromQueue", out var queued) && !queued.GetBoolean()
+                    && task.GetProperty("destination").ValueKind == JsonValueKind.Null;
                 incoming.Load();
                 decisions.Visibility = progressPanel.Visibility = Visibility.Collapsed;
-                if (phase is "review" or "compare") activity.ChangeView(null, 0, null);
+                if (phase is "review" or "compare" or "browser") activity.ChangeView(null, 0, null);
             }
             cancel.Visibility = Visibility.Visible;
             if (task.TryGetProperty("code", out var value)) compare.Text = value.GetString() ?? "";
@@ -423,9 +447,17 @@ public sealed partial class MainWindow
             countdown.Visibility = ShowIf(countdown.Text.Length > 0);
             codePanel.Visibility = ShowIf(compare.Text.Length > 0 || countdown.Text.Length > 0);
             var target = Label(task, "destination");
+            bool web = task.TryGetProperty("browser", out _);
             var resume = task.TryGetProperty("resume", out var allowed) && allowed.GetBoolean() ? "Resume enabled." : "Resume off.";
             switch (phase)
             {
+                case "browser":
+                    status.Text = "Scan to connect";
+                    details.Text = $"Open this one-use link on the same Wi-Fi ({Label(task, "endpoint")}). " +
+                        "Check the certificate if prompted, then compare the code on both screens.";
+                    invitation.Content ??= BrowserInvitation(task.GetProperty("card"));
+                    invitation.Visibility = Visibility.Visible;
+                    break;
                 case "invitation":
                 case "sharing":
                     status.Text = phase == "sharing" ? "Visible nearby as" : "One-time invitation";
@@ -440,7 +472,8 @@ public sealed partial class MainWindow
                     break;
                 case "waiting":
                     status.Text = "Waiting for the receiver";
-                    details.Text = "Compare this new code before they accept. Stop if it differs. " + resume;
+                    details.Text = web ? "Review the file list in the browser and choose Receive files."
+                        : "Compare this new code before they accept. Stop if it differs. " + resume;
                     break;
                 case "review":
                     status.Text = "Check the code and incoming files";
@@ -471,7 +504,7 @@ public sealed partial class MainWindow
             approve.Content = phase == "compare" ? "Codes match — send offer" : "Accept files";
             decisions.Visibility = phase is "review" or "compare" && !task.GetProperty("decided").GetBoolean()
                 ? Visibility.Visible : Visibility.Collapsed;
-            activeHint.Text = receiveHint.Text = status.Text;
+            activeHint.Text = receiveHint.Text = browserHint.Text = status.Text;
         }
 
         async Task Tick()
@@ -491,12 +524,16 @@ public sealed partial class MainWindow
                 if (task.ValueKind != JsonValueKind.Null) { Display(task); return; }
                 relayTimer.Stop();
                 SetActive(false);
-                activeHint.Text = receiveHint.Text = compare.Text = countdown.Text = "";
+                activeHint.Text = receiveHint.Text = browserHint.Text = compare.Text = countdown.Text = "";
+                invitation.Content = null;
+                invitation.Visibility = Visibility.Collapsed;
                 codePanel.Visibility = Visibility.Collapsed;
                 decisions.Visibility = cancel.Visibility = progressPanel.Visibility = busy.Visibility = Visibility.Collapsed;
                 incoming.Load();
                 var result = snapshot.GetProperty("result");
                 bool success = result.ValueKind == JsonValueKind.Object && result.GetProperty("ok").GetBoolean();
+                if (sharingText && success) browserText.Text = "";
+                sharingText = false;
                 status.Text = success ? (preparing ? "Queue ready" : "Verified") : "Transfer stopped";
                 details.Text = result.ValueKind == JsonValueKind.Object ? Label(result, "message") :
                     "Relay restarted. Check the destination before retrying.";
@@ -520,7 +557,7 @@ public sealed partial class MainWindow
             seen = 0;
             SetActive(true);
             preparing = adding;
-            activeHint.Text = receiveHint.Text = "Preparing…";
+            activeHint.Text = receiveHint.Text = browserHint.Text = "Preparing…";
             if (adding) busy.Visibility = Visibility.Visible;
             else { code.Password = ""; GoTo(2); }
             relayTimer.Start();
@@ -531,7 +568,7 @@ public sealed partial class MainWindow
         {
             if (active || starting) throw new InvalidOperationException("Finish the current operation before adding inputs.");
             if (paths.Length == 0) return;
-            GoTo(0);
+            if (handoff || hostIndex != 3) GoTo(0);
             await Begin(new { op = "add", paths, handoff }, true);
         }
 
@@ -545,18 +582,26 @@ public sealed partial class MainWindow
             if (files != null) await QueueInputs(files.Select(file => file.Path).ToArray());
         }
 
-        sending.AllowDrop = true;
-        sending.DragOver += (_, args) =>
+        async Task AddFolder()
         {
-            if (!active && !starting && args.DataView.Contains(StandardDataFormats.StorageItems))
-                args.AcceptedOperation = DataPackageOperation.Copy;
-        };
-        sending.Drop += async (_, args) =>
+            if (await OpenFolderAsync() is { } path) await QueueInputs([path]);
+        }
+
+        foreach (var surface in new[] { sending, browser })
         {
-            args.Handled = true;
-            if (!args.DataView.Contains(StandardDataFormats.StorageItems)) return;
-            await GuardAsync(async () => await QueueInputs((await args.DataView.GetStorageItemsAsync()).Select(i => i.Path).ToArray()));
-        };
+            surface.AllowDrop = true;
+            surface.DragOver += (_, args) =>
+            {
+                if (!active && !starting && args.DataView.Contains(StandardDataFormats.StorageItems))
+                    args.AcceptedOperation = DataPackageOperation.Copy;
+            };
+            surface.Drop += async (_, args) =>
+            {
+                args.Handled = true;
+                if (!args.DataView.Contains(StandardDataFormats.StorageItems)) return;
+                await GuardAsync(async () => await QueueInputs((await args.DataView.GetStorageItemsAsync()).Select(i => i.Path).ToArray()));
+            };
+        }
 
         async Task Send(bool nearby)
         {
@@ -599,10 +644,8 @@ public sealed partial class MainWindow
         }
 
         var queueCard = Card(RelayStack(summary, busy,
-            RustyUi.Toolbar(ActionButton("Add files", AddFiles, true), ActionButton("Add folder", async () =>
-            {
-                if (await OpenFolderAsync() is { } path) await QueueInputs([path]);
-            })), dropHint, queue.Panel, queueActions, allowResume));
+            RustyUi.Toolbar(ActionButton("Add files", AddFiles, true), ActionButton("Add folder", AddFolder)),
+            dropHint, queue.Panel, queueActions, allowResume));
         queueCard.VerticalAlignment = VerticalAlignment.Top;
         var nearbyCard = Card(RelayStack(Heading("Connect nearby"), radarStatus, devices,
             RustyUi.Toolbar(listen, ActionButton("Connect to selected", () => Send(true)))));
@@ -644,8 +687,74 @@ public sealed partial class MainWindow
             ActionButton("Share nearby", () => Receive(true))));
         receiving.Content = RustyUi.Pair(RelayStack(folderCard, savedCard), RelayStack(interfaceCard, sharingCard), 730);
 
+        var browserAdapter = new ComboBox
+        {
+            Header = "This PC's Wi-Fi or LAN address", PlaceholderText = "Choose a private adapter",
+            HorizontalAlignment = HorizontalAlignment.Stretch
+        };
+        async Task BrowserAddresses()
+        {
+            string? previous = browserAdapter.SelectedItem as string;
+            var addresses = (await CallAsync(new { op = "browserAdapters" })).EnumerateArray()
+                .Select(x => x.GetString()).ToArray();
+            browserAdapter.ItemsSource = addresses;
+            if (previous != null && addresses.Contains(previous)) browserAdapter.SelectedItem = previous;
+            else if (addresses.Length == 2) browserAdapter.SelectedIndex = 0;
+        }
+
+        async Task StartBrowser(string mode)
+        {
+            if (active || starting) { GoTo(2); return; }
+            if (browserAdapter.SelectedItem is not string ip)
+                throw new InvalidOperationException("Select the address on the same Wi-Fi as the other device.");
+            string selection = mode switch
+            {
+                "send" when count == 0 => throw new InvalidOperationException("Add files or a folder first."),
+                "send" => $"Offer the whole queue: {summary.Text}, including any hidden by a filter.",
+                "receive" when folder == null => throw new InvalidOperationException("Choose a local folder first."),
+                "receive" => $"Review one incoming offer before saving to {folder}.",
+                _ when string.IsNullOrWhiteSpace(browserText.Text) => throw new InvalidOperationException("Enter some text first."),
+                _ => "Offer the text shown here as Shared text.txt. Your file queue will not be sent."
+            };
+            var request = new
+            {
+                op = "browser", ip, mode, version, confirmed = true,
+                path = mode == "receive" ? folder : null,
+                text = mode == "text" ? browserText.Text : null
+            };
+            if (await ConfirmAsync("Create a private invitation?", selection +
+                $"\nListen on {ip} for one browser for five minutes. Compare the codes before you approve." +
+                (ip == "127.0.0.1" ? "\nThis link works on this PC only." : ""), "Show QR code"))
+                await Begin(request);
+        }
+
+        var connectCard = Card(RelayStack(Heading("Pair over Wi-Fi"),
+            RelayNote("Use a browser on an iPhone, iPad, Android device, Mac or PC. No extra app or account."),
+            browserAdapter, ActionButton("Refresh addresses", BrowserAddresses),
+            RelayNote("Choose the adapter on the same private network. 127.0.0.1 is only for this PC."),
+            RelayNote("Each link uses a temporary HTTPS certificate. If prompted, verify its fingerprint in Activity. Never install a certificate.")));
+        browserAdd.Children.Add(ActionButton("Add files", AddFiles, true));
+        browserAdd.Children.Add(ActionButton("Add folder", AddFolder));
+        browserSend.Children.Add(PageButton("Review queue", 0));
+        browserSend.Children.Add(ActionButton("Send queue", () => StartBrowser("send"), true));
+        var sendCard = Card(RelayStack(Heading("Send to a browser"), browserQueue, browserAdd, browserSend,
+            RelayNote("Up to 512 MiB. Save files individually or as a ZIP. On Apple devices, Share can hand files to AirDrop when supported.")));
+        var getCard = Card(RelayStack(Heading("Receive from a browser"), browserFolder,
+            RustyUi.Toolbar(ActionButton("Choose folder", async () =>
+            {
+                if (await OpenFolderAsync() is { } path) await UseFolder(path);
+            }), ActionButton("Receive files", () => StartBrowser("receive"), true)),
+            RelayNote("Review names and sizes on this PC before accepting. No automatic saving or resume.")));
+        var noteCard = Card(RelayStack(Heading("Share a note"), browserText,
+            RustyUi.Toolbar(ActionButton("Send text", () => StartBrowser("text")), ActionButton("Clear", () =>
+            {
+                browserText.Text = "";
+                return Task.CompletedTask;
+            }))));
+        browser.Content = RustyUi.Pair(RelayStack(connectCard, noteCard), RelayStack(sendCard, getCard), 710);
+
         interrupted.Click += async (_, _) => await GuardAsync(ReadReceipts);
-        var currentCard = Card(RelayStack(status, codePanel, details, progressPanel, incoming.Panel, decisions, cancel, idleActions));
+        var currentCard = Card(RelayStack(status, codePanel, details, progressPanel, incoming.Panel, decisions, cancel, invitation, idleActions));
         currentCard.VerticalAlignment = VerticalAlignment.Top;
         var history = RelayStack(Heading("This session · last 30 transfers"),
             RustyUi.Toolbar(interrupted, ActionButton("Clear history", async () =>
@@ -658,8 +767,15 @@ public sealed partial class MainWindow
                 await ReadReceipts();
             })), receipts);
         activity.Content = RustyUi.Pair(currentCard, history, 760, 1.18);
-        AddPage("Send", "\uE724", new ScrollViewer { Content = RelayStack(activeBanner, sending) }, ReadQueue);
-        AddPage("Receive", "\uE896", new ScrollViewer { Content = RelayStack(receiveBanner, receiving) }, LoadReceiver);
+        AddPage("Send", "\uE724", new ScrollViewer { Content = RelayStack(activeBanner, sending) }, ReadQueue,
+            PageButton("Phone or browser", 3));
+        AddPage("Receive", "\uE896", new ScrollViewer { Content = RelayStack(receiveBanner, receiving) }, LoadReceiver,
+            PageButton("Phone or browser", 3));
         AddPage("Activity", "\uE81C", activity, ReadReceipts);
+        AddPage("Phone or browser", "\uE8EA", new ScrollViewer { Content = RelayStack(browserBanner, browser) }, async () =>
+        {
+            await ReadQueue();
+            if (!active && !starting) await BrowserAddresses();
+        });
     }
 }
