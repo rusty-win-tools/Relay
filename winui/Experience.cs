@@ -21,11 +21,18 @@ public sealed partial class MainWindow
         return pane;
     }
 
-    private static StackPanel RelayRow(params UIElement[] children)
+    private static TextBlock RelayNote(string text)
     {
-        var row = RelayStack(children);
-        row.Orientation = Orientation.Horizontal;
-        return row;
+        var note = Caption(text);
+        note.TextWrapping = TextWrapping.Wrap;
+        return note;
+    }
+
+    private static CheckBox RelayOption(string text)
+    {
+        var option = new CheckBox { Content = new TextBlock { Text = text, TextWrapping = TextWrapping.Wrap } };
+        AutomationProperties.SetName(option, text);
+        return option;
     }
 
     private static TextBlock RelayText(string text = "") => new()
@@ -35,44 +42,84 @@ public sealed partial class MainWindow
 
     private sealed class ManifestList
     {
-        private readonly ListView rows = new() { MaxHeight = 215, SelectionMode = ListViewSelectionMode.Single };
-        private readonly TextBox filter = new() { PlaceholderText = "Find a file in this list", MaxLength = 255 };
-        private readonly TextBlock count = Caption("");
+        private readonly ListView rows = new()
+        {
+            MaxHeight = 282, SelectionMode = ListViewSelectionMode.Single, ItemContainerStyle = StyleFor("ResultItem")
+        };
+        private readonly TextBox filter = new() { PlaceholderText = "Filter by name or size", MaxLength = 255 };
+        private readonly TextBlock count = RelayNote("");
         private readonly TextBlock detail = RelayText();
-        private string[] source = [];
+        private readonly Border header = RustyUi.Inset(Line("File", "Size", true));
+        private (string Name, string Size, string Description)[] source = [];
         private int[] visible = [];
 
         internal StackPanel Panel { get; }
         internal int Count => source.Length;
+        internal Action<bool>? CanRemove { get; set; }
         internal int Selected => rows.SelectedIndex >= 0 && rows.SelectedIndex < visible.Length
             ? visible[rows.SelectedIndex] : -1;
+
+        private static Grid Line(string name, string size, bool muted = false) => RustyUi.Cells(
+            (RustyUi.Cell(name, muted: muted), 3), (RustyUi.Cell(size, numeric: true, muted: muted), 1.1));
 
         internal ManifestList(string label)
         {
             AutomationProperties.SetName(rows, label);
             AutomationProperties.SetName(filter, $"Filter {label}");
-            rows.SelectionChanged += (_, _) => detail.Text = rows.SelectedItem as string ?? "";
+            header.Padding = new Thickness(10, 5, 10, 5);
+            // Build cells only for realized files, not the whole 2,048-file offer.
+            rows.ContainerContentChanging += (_, args) =>
+            {
+                if (args.InRecycleQueue || args.ItemIndex < 0 || args.ItemIndex >= visible.Length) return;
+                var file = source[visible[args.ItemIndex]];
+                var row = args.ItemContainer;
+                row.Padding = new Thickness(10, 0, 10, 0);
+                row.Margin = new Thickness(0);
+                row.Content = Line(file.Name, file.Size);
+                AutomationProperties.SetName(row, file.Description);
+                ToolTipService.SetToolTip(row, file.Description);
+                args.Handled = true;
+            };
+            rows.SelectionChanged += (_, _) =>
+            {
+                int index = Selected;
+                detail.Text = index < 0 ? "" : source[index].Description;
+                detail.Visibility = ShowIf(index >= 0);
+                CanRemove?.Invoke(index >= 0);
+            };
             filter.TextChanged += (_, _) => Filter();
-            Panel = RelayStack(filter, count, rows, detail);
+            Panel = RelayStack(filter, count, header, rows, detail);
+            Panel.Spacing = 6;
             Panel.Visibility = Visibility.Collapsed;
         }
 
         internal void Load(JsonElement files = default)
         {
-            source = files.ValueKind == JsonValueKind.Array ? DescribeFiles(files) : [];
-            filter.Text = "";
-            Filter();
+            rows.ItemsSource = null;
+            visible = [];
+            source = files.ValueKind == JsonValueKind.Array ? files.EnumerateArray().Select(file =>
+            {
+                string name = Label(file, "name"), size = Size(Number(file, "bytes"));
+                return (name, size, $"{size}   ·   {name}");
+            }).ToArray() : [];
+            if (filter.Text.Length == 0) Filter();
+            else filter.Text = "";
             Panel.Visibility = ShowIf(source.Length > 0);
         }
 
         private void Filter()
         {
             string query = filter.Text.Trim();
+            rows.SelectedIndex = -1;
             visible = Enumerable.Range(0, source.Length)
-                .Where(i => source[i].Contains(query, StringComparison.OrdinalIgnoreCase)).ToArray();
-            rows.ItemsSource = visible.Select(i => source[i]).ToArray();
-            detail.Text = "";
-            count.Text = $"{visible.Length:N0} of {source.Length:N0} shown · Filtering does not change the offer.";
+                .Where(i => source[i].Description.Contains(query, StringComparison.OrdinalIgnoreCase)).ToArray();
+            rows.ItemsSource = visible.Select(i => source[i].Description).ToArray();
+            header.Visibility = rows.Visibility = ShowIf(visible.Length > 0);
+            detail.Visibility = Visibility.Collapsed;
+            CanRemove?.Invoke(false);
+            count.Text = visible.Length == 0
+                ? "No matching files. Clear the filter to see the entire offer."
+                : $"{visible.Length:N0} of {source.Length:N0} shown · Filtering does not change the offer.";
         }
     }
 
@@ -87,9 +134,6 @@ public sealed partial class MainWindow
     private static string Label(JsonElement value, string name) => value.GetProperty(name).GetString() ?? "";
     private static long Number(JsonElement value, string name) => value.GetProperty(name).GetInt64();
 
-    private static string[] DescribeFiles(JsonElement items) => items.EnumerateArray()
-        .Select(file => $"{Size(Number(file, "bytes"))}    ·    {Label(file, "name")}").ToArray();
-
     private static async Task ShowRelayFolder(string location)
     {
         if (!await Windows.System.Launcher.LaunchFolderAsync(await StorageFolder.GetFolderFromPathAsync(location)))
@@ -101,31 +145,51 @@ public sealed partial class MainWindow
         var queue = new ManifestList("Files to offer");
         var summary = Heading("Reading the queue…");
         var busy = new ProgressBar { IsIndeterminate = true, Visibility = Visibility.Collapsed };
+        AutomationProperties.SetName(busy, "Preparing files");
+        var dropHint = RustyUi.Empty("\uE8B7", "Drop files or folders here",
+            "Review up to 2,048 files before connecting. Nothing is sent until you confirm.");
+        dropHint.Style = StyleFor("Inset");
+        dropHint.Visibility = Visibility.Collapsed;
         var address = new TextBox { Header = "Receiver address and port", PlaceholderText = "IPv4:port", MaxLength = 32 };
         var code = new PasswordBox { Header = "One-time invitation code", PlaceholderText = "Four groups of four characters", MaxLength = 32 };
-        var allowResume = new CheckBox { Content = "Allow the receiver to keep interrupted data and resume later" };
+        var allowResume = RelayOption("Allow the receiver to keep interrupted data and resume later");
         var devices = new ComboBox { Header = "Nearby PCs", PlaceholderText = "Select a Relay announcement", HorizontalAlignment = HorizontalAlignment.Stretch };
-        var radarStatus = Caption("Hidden. Listen only when you want to connect.");
-        var adapter = new ComboBox { Header = "Local IPv4 interface", PlaceholderText = "List addresses, then select one", MinWidth = 250 };
+        var radarStatus = RelayNote("Hidden. Listen only when you want to connect.");
+        var adapter = new ComboBox { Header = "Local IPv4 interface", PlaceholderText = "List addresses, then select one", HorizontalAlignment = HorizontalAlignment.Stretch };
         var destination = RelayText("Choose a private folder. Received files go into a new Relay folder.");
         var savedLabel = RelayText("No destination saved.");
-        var savedButtons = RelayRow();
+        var savedButtons = RustyUi.Toolbar();
         var name = new TextBox { Header = "Name for nearby sharing only", Text = "Windows PC", MaxLength = 32 };
-        var keep = new CheckBox { Content = "Keep and resume interrupted transfers in this folder" };
+        var keep = RelayOption("Keep and resume interrupted transfers in this folder");
         var status = Heading("No transfer in progress");
+        status.TextWrapping = TextWrapping.Wrap;
         var details = RelayText("Start a transfer from Send or Receive.");
         var compare = RelayText();
-        compare.FontSize = 28;
+        compare.FontSize = 22;
+        compare.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
         var countdown = Caption("");
-        var progress = new ProgressBar { Maximum = 100, Visibility = Visibility.Collapsed };
+        var codePanel = RustyUi.Inset(RelayStack(compare, countdown));
+        codePanel.Visibility = Visibility.Collapsed;
+        var progress = new ProgressBar { Maximum = 100 };
+        AutomationProperties.SetName(progress, "Transfer progress");
+        var completed = RustyUi.Cell("", true);
+        var totalSize = RustyUi.Cell("", true);
+        var rate = RustyUi.Cell("", true);
+        var progressPanel = RelayStack(progress, TransferLine("Complete", "Total", "Rate", true),
+            RustyUi.Cells((completed, 1.2), (totalSize, 1.2), (rate, 1.4)));
+        progressPanel.Spacing = 5;
+        progressPanel.Visibility = Visibility.Collapsed;
         var incoming = new ManifestList("Incoming files for review");
         var receipts = RelayStack();
         var interrupted = new CheckBox { Content = "Interrupted only" };
         var activity = new ScrollViewer();
-        var sending = new StackPanel { Spacing = 14 };
-        var receiving = new StackPanel { Spacing = 14 };
-        var activeHint = Caption("");
-        var receiveHint = Caption("");
+        var sending = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch };
+        var receiving = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch };
+        var activeHint = RelayNote("");
+        var receiveHint = RelayNote("");
+        var idleActions = RustyUi.Toolbar(PageButton("Send files", 0), PageButton("Receive files", 1));
+        var activeBanner = Banner(activeHint);
+        var receiveBanner = Banner(receiveHint);
         string? folder = null;
         int count = 0;
         long version = -1, current = 0, seen = 0;
@@ -133,6 +197,46 @@ public sealed partial class MainWindow
         JsonElement? savedReceiver = null;
         string kind = "", deviceSignature = "";
         JsonElement[] peers = [];
+        Button PageButton(string text, int index) => ActionButton(text, () =>
+        {
+            GoTo(index);
+            return Task.CompletedTask;
+        });
+
+        Border Banner(TextBlock hint)
+        {
+            var banner = RustyUi.Inset(Row(new FontIcon { Glyph = "\uE81C", FontSize = 16 }, hint,
+                PageButton("View activity", 2)));
+            banner.Visibility = Visibility.Collapsed;
+            return banner;
+        }
+
+        void SetActive(bool running)
+        {
+            active = running;
+            sending.IsEnabled = receiving.IsEnabled = !running;
+            sending.Opacity = receiving.Opacity = running ? 0.65 : 1;
+            activeBanner.Visibility = receiveBanner.Visibility = ShowIf(running);
+            idleActions.Visibility = ShowIf(!running);
+        }
+
+        var queueActions = RustyUi.Toolbar();
+        queueActions.Visibility = Visibility.Collapsed;
+        var remove = new ContentControl { Content = ActionButton("Remove selected", async () =>
+        {
+            if (queue.Selected < 0) throw new InvalidOperationException("Select a file to remove.");
+            await CallAsync(new { op = "remove", version, index = queue.Selected });
+            await ReadQueue();
+        }) };
+        queue.CanRemove = enabled => remove.IsEnabled = enabled;
+        queueActions.Children.Add(remove);
+        queueActions.Children.Add(ActionButton("Clear queue", async () =>
+        {
+            if (count == 0 || !await ConfirmAsync("Clear the queue?", "This removes the selected inputs from Relay, not your files.", "Clear")) return;
+            await CallAsync(new { op = "clear", version });
+            await ReadQueue();
+        }));
+
         CanClosePreviewAsync = async () =>
         {
             if (starting || saving) return false;
@@ -156,7 +260,7 @@ public sealed partial class MainWindow
             var receiver = new { folder, name = name.Text.Trim() };
             var previous = savedReceiver;
             if (!await ConfirmAsync(save ? "Remember this receiver?" : "Forget this receiver?",
-                save ? $"Save {receiver.name} and {folder} in this PC’s preview profile as plain text. Sharing, invitations, adapters and resume choices are not saved."
+                save ? $"Save {receiver.name} and {folder} in this PC’s Relay profile as plain text. Sharing, invitations, adapters and resume choices are not saved."
                     : "Only the saved location and name will be removed. Received files and resume data stay on disk.",
                 save ? "Remember" : "Forget")) return;
             saving = true;
@@ -179,8 +283,14 @@ public sealed partial class MainWindow
             version = Number(saved, "version");
             queue.Load(saved.GetProperty("items"));
             count = queue.Count;
-            summary.Text = count == 0 ? "Choose files to send" : $"{count:N0} files   ·   {Size(Number(saved, "total"))}";
+            dropHint.Visibility = ShowIf(count == 0);
+            queueActions.Visibility = ShowIf(count > 0);
+            summary.Text = count == 0 ? "Files to offer" : $"{count:N0} {(count == 1 ? "file" : "files")}   ·   {Size(Number(saved, "total"))}";
         }
+
+        static Grid TransferLine(string first, string second, string third, bool muted = false) => RustyUi.Cells(
+            (RustyUi.Cell(first, true, muted), 1.2), (RustyUi.Cell(second, true, muted), 1.2),
+            (RustyUi.Cell(third, true, muted), 1.4));
 
         async Task ReadReceipts()
         {
@@ -193,7 +303,8 @@ public sealed partial class MainWindow
                 if (!entry.GetProperty("ok").GetBoolean())
                 {
                     string state = entry.GetProperty("cancelled").GetBoolean() ? "Cancelled" : "Stopped";
-                    var note = RelayStack(Heading($"{(target.Length == 0 ? "Send" : "Receive")} · {state}"), Caption(time));
+                    var note = RelayStack(RustyUi.Toolbar(RustyUi.Badge(state), Caption(time)),
+                        Label(target.Length == 0 ? "Sending interrupted" : "Receiving interrupted"));
                     if (entry.TryGetProperty("done", out var transferred))
                         note.Children.Add(RelayText($"Last progress: {Size(transferred.GetInt64())} of {Size(Number(entry, "total"))}. Check the destination before retrying."));
                     if (entry.GetProperty("resumable").GetBoolean())
@@ -213,10 +324,16 @@ public sealed partial class MainWindow
                 if (interrupted.IsChecked == true) continue;
                 string location = Label(entry, "saved");
                 string direction = location.Length == 0 ? "Sent to" : "Received from";
-                var pane = RelayStack(Heading($"{direction} {Label(entry, "peer")}"), Caption($"{time}   ·   Verified"),
-                    RelayText($"{Number(entry, "count"):N0} files   ·   {Size(Number(entry, "total"))}   ·   {entry.GetProperty("seconds").GetDouble():N1} seconds"));
+                var peer = RelayText($"{direction} {Label(entry, "peer")}");
+                peer.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
+                var figures = RelayStack(TransferLine("Files", "Total", "Duration", true),
+                    TransferLine($"{Number(entry, "count"):N0}", Size(Number(entry, "total")),
+                        $"{entry.GetProperty("seconds").GetDouble():N1} s"));
+                figures.Spacing = 3;
+                var pane = RelayStack(RustyUi.Toolbar(RustyUi.Badge("Verified"), Caption(time)), peer,
+                    RustyUi.Inset(figures));
                 if (entry.GetProperty("reused").ValueKind == JsonValueKind.Number)
-                    pane.Children.Add(Caption($"Reused {Size(Number(entry, "reused"))} · skipped {Number(entry, "skipped")} whole files · {Size(Number(entry, "total") - Number(entry, "reused"))} transferred"));
+                    pane.Children.Add(RelayNote($"Reused {Size(Number(entry, "reused"))} · skipped {Number(entry, "skipped")} whole files · {Size(Number(entry, "total") - Number(entry, "reused"))} transferred"));
                 if (entry.GetProperty("cleanup").GetBoolean())
                     pane.Children.Add(RelayText("Some resume data may remain in .relay-resume-v1. Check before retrying."));
                 if (location.Length > 0)
@@ -226,7 +343,9 @@ public sealed partial class MainWindow
                 }
                 receipts.Children.Add(Card(pane));
             }
-            if (receipts.Children.Count == 0) receipts.Children.Add(Caption("No matching transfers this session."));
+            if (receipts.Children.Count == 0) receipts.Children.Add(interrupted.IsChecked == true
+                ? RustyUi.Empty("\uE73E", "No interrupted transfers", "Clear the filter to see verified receipts.")
+                : RustyUi.Empty("\uE81C", "No transfers yet", "Verified receipts and interrupted attempts appear here until you close Relay."));
         }
 
         async Task Decide(bool accept)
@@ -246,7 +365,7 @@ public sealed partial class MainWindow
 
         var approve = ActionButton("Accept files", () => Decide(true), true);
         var decline = ActionButton("Decline", () => Decide(false));
-        var decisions = RelayRow(approve, decline);
+        var decisions = RustyUi.Toolbar(approve, decline);
         decisions.Visibility = Visibility.Collapsed;
         var cancel = ActionButton("Stop transfer", async () => { await CallAsync(new { op = "cancel", id = current }); });
         cancel.Visibility = Visibility.Collapsed;
@@ -295,12 +414,14 @@ public sealed partial class MainWindow
                 kind = phase;
                 compare.Text = countdown.Text = "";
                 incoming.Load();
-                decisions.Visibility = progress.Visibility = Visibility.Collapsed;
+                decisions.Visibility = progressPanel.Visibility = Visibility.Collapsed;
                 if (phase is "review" or "compare") activity.ChangeView(null, 0, null);
             }
             cancel.Visibility = Visibility.Visible;
-            if (task.TryGetProperty("code", out var value)) compare.Text = value.GetString();
+            if (task.TryGetProperty("code", out var value)) compare.Text = value.GetString() ?? "";
             if (task.TryGetProperty("seconds", out var time)) countdown.Text = $"Expires in {time.GetInt64()} seconds";
+            countdown.Visibility = ShowIf(countdown.Text.Length > 0);
+            codePanel.Visibility = ShowIf(compare.Text.Length > 0 || countdown.Text.Length > 0);
             var target = Label(task, "destination");
             var resume = task.TryGetProperty("resume", out var allowed) && allowed.GetBoolean() ? "Resume enabled." : "Resume off.";
             switch (phase)
@@ -334,10 +455,13 @@ public sealed partial class MainWindow
                     status.Text = $"Transferring file {Number(task, "index")} of {Number(task, "count")}";
                     long done = Number(task, "done"), total = Number(task, "total");
                     progress.Value = 100.0 * done / Math.Max(1, total);
-                    progress.Visibility = Visibility.Visible;
-                    details.Text = $"{Label(task, "file")}\n{Size(done)} of {Size(total)}  ·  {Size(task.GetProperty("rate").GetDouble())}/s";
+                    progressPanel.Visibility = Visibility.Visible;
+                    completed.Text = Size(done);
+                    totalSize.Text = Size(total);
+                    rate.Text = $"{Size(task.GetProperty("rate").GetDouble())}/s";
+                    details.Text = Label(task, "file");
                     if (task.GetProperty("reused").ValueKind == JsonValueKind.Number)
-                        details.Text += $"  ·  {Size(Number(task, "reused"))} reused  ·  {Number(task, "skipped"):N0} whole files skipped";
+                        details.Text += $"\n{Size(Number(task, "reused"))} reused  ·  {Number(task, "skipped"):N0} whole files skipped";
                     break;
                 default:
                     status.Text = Label(task, "label");
@@ -347,7 +471,7 @@ public sealed partial class MainWindow
             approve.Content = phase == "compare" ? "Codes match — send offer" : "Accept files";
             decisions.Visibility = phase is "review" or "compare" && !task.GetProperty("decided").GetBoolean()
                 ? Visibility.Visible : Visibility.Collapsed;
-            activeHint.Text = receiveHint.Text = $"{status.Text}   ·   Open Activity for details or to stop.";
+            activeHint.Text = receiveHint.Text = status.Text;
         }
 
         async Task Tick()
@@ -366,11 +490,10 @@ public sealed partial class MainWindow
                 var task = snapshot.GetProperty("task");
                 if (task.ValueKind != JsonValueKind.Null) { Display(task); return; }
                 relayTimer.Stop();
-                active = false;
-                sending.IsHitTestVisible = receiving.IsHitTestVisible = true;
-                sending.Opacity = receiving.Opacity = 1;
+                SetActive(false);
                 activeHint.Text = receiveHint.Text = compare.Text = countdown.Text = "";
-                decisions.Visibility = cancel.Visibility = progress.Visibility = busy.Visibility = Visibility.Collapsed;
+                codePanel.Visibility = Visibility.Collapsed;
+                decisions.Visibility = cancel.Visibility = progressPanel.Visibility = busy.Visibility = Visibility.Collapsed;
                 incoming.Load();
                 var result = snapshot.GetProperty("result");
                 bool success = result.ValueKind == JsonValueKind.Object && result.GetProperty("ok").GetBoolean();
@@ -395,11 +518,9 @@ public sealed partial class MainWindow
             finally { starting = false; }
             ClearPeers();
             seen = 0;
-            active = true;
+            SetActive(true);
             preparing = adding;
-            sending.IsHitTestVisible = receiving.IsHitTestVisible = false;
-            sending.Opacity = receiving.Opacity = 0.65;
-            activeHint.Text = receiveHint.Text = "Preparing…   ·   Open Activity for details or to stop.";
+            activeHint.Text = receiveHint.Text = "Preparing…";
             if (adding) busy.Visibility = Visibility.Visible;
             else { code.Password = ""; GoTo(2); }
             relayTimer.Start();
@@ -477,27 +598,18 @@ public sealed partial class MainWindow
                 nearby ? "Share nearby" : "Create invitation")) await Begin(request);
         }
 
-        sending.Children.Add(Card(RelayStack(summary, busy,
-            RelayRow(ActionButton("Add files", AddFiles, true), ActionButton("Add folder", async () =>
+        var queueCard = Card(RelayStack(summary, busy,
+            RustyUi.Toolbar(ActionButton("Add files", AddFiles, true), ActionButton("Add folder", async () =>
             {
                 if (await OpenFolderAsync() is { } path) await QueueInputs([path]);
-            })),
-            Caption("Drop files or folders here. Review up to 2,048 regular files before connecting."), queue.Panel,
-            RelayRow(ActionButton("Remove selected", async () =>
-            {
-                if (queue.Selected < 0) throw new InvalidOperationException("Select a file to remove.");
-                await CallAsync(new { op = "remove", version, index = queue.Selected });
-                await ReadQueue();
-            }), ActionButton("Clear queue", async () =>
-            {
-                if (count == 0 || !await ConfirmAsync("Clear the queue?", "This removes the selected inputs from Relay, not your files.", "Clear")) return;
-                await CallAsync(new { op = "clear", version });
-                await ReadQueue();
-            })), allowResume)));
-        sending.Children.Add(Card(RelayStack(Heading("Nearby"), radarStatus, devices,
-            RelayRow(listen, ActionButton("Connect to selected", () => Send(true))))));
-        sending.Children.Add(Card(RelayStack(Heading("Use an invitation"), address, code,
-            ActionButton("Send offer", () => Send(false), true))));
+            })), dropHint, queue.Panel, queueActions, allowResume));
+        queueCard.VerticalAlignment = VerticalAlignment.Top;
+        var nearbyCard = Card(RelayStack(Heading("Connect nearby"), radarStatus, devices,
+            RustyUi.Toolbar(listen, ActionButton("Connect to selected", () => Send(true)))));
+        var invitationCard = Card(RelayStack(Heading("Use an invitation"), address, code,
+            ActionButton("Send offer", () => Send(false), true)));
+        sending.Content = RustyUi.Pair(queueCard, RelayStack(nearbyCard, invitationCard), 750, 1.2);
+
         savedButtons.Visibility = Visibility.Collapsed;
         savedButtons.Children.Add(ActionButton("Use saved folder & name", async () =>
         {
@@ -506,33 +618,37 @@ public sealed partial class MainWindow
             name.Text = Label(saved, "name");
         }));
         savedButtons.Children.Add(ActionButton("Forget", () => SaveReceiver(false)));
-        receiving.Children.Add(Card(RelayStack(Heading("Where to save files"), destination,
-            RelayRow(ActionButton("Choose folder", async () =>
+        var folderCard = Card(RelayStack(Heading("Where to save files"), RustyUi.Inset(destination),
+            RustyUi.Toolbar(ActionButton("Choose folder", async () =>
             {
                 var path = await OpenFolderAsync();
                 if (path != null) await UseFolder(path);
-            }), ActionButton("Open resume folder", async () =>
+            }, true), ActionButton("Open resume folder", async () =>
             {
                 if (folder == null) throw new InvalidOperationException("Choose a receive folder first.");
                 var path = await CallAsync(new { op = "resumeFolder", path = folder });
                 await ShowRelayFolder(path.GetString() ?? throw new InvalidOperationException("No resume folder."));
-            })), keep, RelayText("Resume keeps unencrypted blocks under .relay-resume-v1 and may need twice the free space."),
-            Heading("Remembered receiver"), savedLabel, savedButtons, ActionButton("Remember folder & display name", () => SaveReceiver(true)))));
-        receiving.Children.Add(Card(RelayStack(Heading("One connection · five minutes"), adapter,
+            })), keep, RelayNote("Resume keeps unencrypted blocks under .relay-resume-v1 and may need twice the free space.")));
+        var savedCard = Card(RelayStack(Heading("Remembered receiver"), savedLabel, savedButtons,
+            ActionButton("Remember folder & display name", () => SaveReceiver(true))));
+        var interfaceCard = Card(RelayStack(Heading("One connection · five minutes"), adapter,
             ActionButton("List addresses", async () =>
             {
                 var result = await CallAsync(new { op = "adapters" });
                 adapter.ItemsSource = result.EnumerateArray().Select(x => x.GetString()).ToArray();
                 adapter.SelectedIndex = 0;
-            }), RelayText("127.0.0.1 is for this PC only. Give the code only to your sender."),
-            ActionButton("Create private invitation", () => Receive(false), true))));
-        receiving.Children.Add(Card(RelayStack(Heading("Or be visible nearby"), name,
-            RelayText("Your chosen name and address are visible on this network until a sender connects or sharing expires."),
-            ActionButton("Share nearby", () => Receive(true)))));
+            }), RelayNote("Both modes use this interface. 127.0.0.1 is for this PC only. Give the code only to your sender."),
+            ActionButton("Create private invitation", () => Receive(false), true)));
+        var sharingCard = Card(RelayStack(Heading("Or be visible nearby"), name,
+            RelayNote("Your chosen name and address are visible on this network until a sender connects or sharing expires."),
+            ActionButton("Share nearby", () => Receive(true))));
+        receiving.Content = RustyUi.Pair(RelayStack(folderCard, savedCard), RelayStack(interfaceCard, sharingCard), 730);
+
         interrupted.Click += async (_, _) => await GuardAsync(ReadReceipts);
-        activity.Content = RelayStack(Card(RelayStack(status, compare, countdown, details, incoming.Panel,
-            progress, decisions, cancel)), Heading("This session · last 30 transfers"),
-            RelayRow(interrupted, ActionButton("Clear history", async () =>
+        var currentCard = Card(RelayStack(status, codePanel, details, progressPanel, incoming.Panel, decisions, cancel, idleActions));
+        currentCard.VerticalAlignment = VerticalAlignment.Top;
+        var history = RelayStack(Heading("This session · last 30 transfers"),
+            RustyUi.Toolbar(interrupted, ActionButton("Clear history", async () =>
             {
                 if (active || starting) throw new InvalidOperationException("Finish the current operation first.");
                 if (!await ConfirmAsync("Clear session activity?", "Discard receipts and interrupted attempts. Files and resume data are not affected.", "Clear")) return;
@@ -541,8 +657,9 @@ public sealed partial class MainWindow
                 details.Text = "Start a transfer from Send or Receive.";
                 await ReadReceipts();
             })), receipts);
-        AddPage("Send", "\uE724", new ScrollViewer { Content = RelayStack(activeHint, sending) }, ReadQueue);
-        AddPage("Receive", "\uE896", new ScrollViewer { Content = RelayStack(receiveHint, receiving) }, LoadReceiver);
+        activity.Content = RustyUi.Pair(currentCard, history, 760, 1.18);
+        AddPage("Send", "\uE724", new ScrollViewer { Content = RelayStack(activeBanner, sending) }, ReadQueue);
+        AddPage("Receive", "\uE896", new ScrollViewer { Content = RelayStack(receiveBanner, receiving) }, LoadReceiver);
         AddPage("Activity", "\uE81C", activity, ReadReceipts);
     }
 }

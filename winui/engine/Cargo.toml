@@ -2,6 +2,7 @@
 name = "rusty-relay-engine"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 publish = false
 
 # Compile the classic protocol as a library, without the GUI or its network tests.
