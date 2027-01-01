@@ -69,25 +69,26 @@ impl Control {
         self.answer.lock().unwrap().get_or_insert(accept);
         self.decision.notify_one();
     }
+    pub fn wait_for_decision(&self, timeout: Duration) -> Result<Option<bool>> {
+        let (answer, _) = self
+            .decision
+            .wait_timeout_while(self.answer.lock().unwrap(), timeout, |answer| {
+                answer.is_none()
+            })
+            .unwrap();
+        self.check()?;
+        Ok(*answer)
+    }
     fn approved(&self, expires: Instant) -> Result<bool> {
         loop {
             let remaining = expires.saturating_duration_since(Instant::now());
-            let (answer, _) = self
-                .decision
-                .wait_timeout_while(
-                    self.answer.lock().unwrap(),
-                    remaining.min(Duration::from_millis(250)),
-                    |answer| answer.is_none(),
-                )
-                .unwrap();
-            self.check()?;
+            let answer = self.wait_for_decision(remaining.min(Duration::from_millis(250)))?;
             if Instant::now() >= expires {
                 return Ok(false);
             }
-            if let Some(value) = *answer {
+            if let Some(value) = answer {
                 return Ok(value);
             }
-            drop(answer);
             // During a decision the peer is waiting, not sending. Detect a
             // cancelled request without consuming TLS bytes or blocking the UI.
             if let Some(socket) = self.socket.lock().unwrap().as_ref() {

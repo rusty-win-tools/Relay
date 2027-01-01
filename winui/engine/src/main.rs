@@ -1,6 +1,7 @@
 //! Private JSON-lines transport for the WinUI window. The engine exits on pipe closure.
 mod app;
 mod store;
+mod web;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};

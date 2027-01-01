@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>Rusty Relay | Local transfer</title>
+  <link rel="stylesheet" href="/share.css">
+  <script src="/share.js" defer></script>
+</head>
+<body>
+  <header>
+    <svg width="36" height="36" viewBox="0 0 36 36" fill="none" aria-hidden="true">
+      <rect width="36" height="36" rx="12" fill="currentColor"/>
+      <path d="M9 14h18l-5-5M27 22H9l5 5" stroke="white" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>
+    Rusty Relay
+    <small>Local Wi-Fi</small>
+  </header>
+  <main>
+    <section aria-live="polite">
+      <p id="step">Private invitation</p>
+      <h1 id="title">Connect to this PC</h1>
+      <p id="detail">Open Relay on the other screen. Both of you will review the transfer before any files move.</p>
+    </section>
+    <noscript>JavaScript is required to check the invitation and verify files.</noscript>
+    <div id="comparison" hidden>
+      <span>Match both screens</span>
+      <strong id="code"></strong>
+    </div>
+    <p id="remaining" hidden></p>
+    <div id="picker" hidden>
+      <div class="choices">
+        <label>Files or photos<input type="file" multiple id="files"></label>
+        <label id="folders">Folder<input type="file" webkitdirectory multiple id="folder"></label>
+      </div>
+      <label for="text">Or send a text note</label>
+      <textarea id="text" rows="3" maxlength="262144" placeholder="Type or paste text here"></textarea>
+    </div>
+    <section id="manifest" hidden>
+      <h2 id="summary"></h2>
+      <ul id="list" aria-label="Files"></ul>
+    </section>
+    <section id="meter" hidden>
+      <progress id="progress" value="0" max="1" aria-label="Transfer progress"></progress>
+      <p id="amount"></p>
+    </section>
+    <p id="error" role="alert" hidden></p>
+    <div id="controls">
+      <button type="button" id="action" disabled>Connect</button>
+      <button type="button" class="secondary" id="cancel" hidden>Cancel</button>
+    </div>
+    <section id="received" hidden>
+      <button type="button" id="share" hidden>Share files</button>
+      <p id="handoff">On an Apple device, choose AirDrop in the share sheet if available.</p>
+      <button type="button" class="secondary" id="zip" hidden>Save all as ZIP</button>
+      <button type="button" class="secondary" id="copy" hidden>Copy text</button>
+      <p id="saved" role="status"></p>
+    </section>
+  </main>
+  <footer>Direct connection &middot; No account or cloud storage</footer>
+</body>
+</html>
